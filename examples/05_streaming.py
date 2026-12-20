@@ -13,7 +13,6 @@ app = marimo.App(
 def _():
     import importlib.util
     import json
-    import resource
     import tempfile
     import time
     from pathlib import Path
@@ -25,7 +24,7 @@ def _():
 
     from _support import (
         COLORS, classification_metrics, diagnostics_summary, fit_cost_summary,
-        plot_style, regression_metrics, require_success, style_axes,
+        peak_rss_mib, plot_style, regression_metrics, require_success, style_axes,
         synthetic_classification, synthetic_regression,
     )
     from stratified_models import (
@@ -69,7 +68,7 @@ def _():
         plt,
         regression_metrics,
         require_success,
-        resource,
+        peak_rss_mib,
         style_axes,
         synthetic_classification,
         synthetic_regression,
@@ -471,16 +470,14 @@ def _(
     parquet_source,
     pd,
     require_success,
-    resource,
+    peak_rss_mib,
     tempfile,
     time,
 ):
     if large_run_form.value is None:
         large_run_output = mo.callout("The larger experiment has not been run. All quick checks above are complete.", kind="neutral")
-        large_directory = None
     elif importlib.util.find_spec("pyarrow") is None:
         large_run_output = mo.callout("Install the Parquet/notebook dependencies to run this experiment.", kind="warn")
-        large_directory = None
     else:
         import pyarrow as _pa
         import pyarrow.parquet as _pq
@@ -488,58 +485,58 @@ def _(
         _configuration = large_run_form.value
         _n_rows = int(_configuration["rows"])
         _batch_rows = int(_configuration["batch_size"])
-        large_directory = tempfile.TemporaryDirectory(prefix="stratified-large-stream-")
-        _path = Path(large_directory.name) / "large.parquet"
-        _started = time.perf_counter()
-        with _pq.ParquetWriter(
-            _path,
-            _pa.schema([("x", _pa.float64()), ("group", _pa.int64()), ("target", _pa.float64())]),
-        ) as _writer:
-            for _start in range(0, _n_rows, 16_384):
-                _ids = np.arange(_start, min(_start + 16_384, _n_rows), dtype=np.int64)
-                _groups = _ids % 6
-                _x = np.sin(_ids * 0.731) + np.cos(_ids * 0.017)
-                _y = (1 + 0.4 * np.sin(_groups)) * _x + 0.2 * np.cos(_groups) + 0.1 * np.sin(_ids * 2.31)
-                _writer.write_table(_pa.table({"x": _x, "group": _groups, "target": _y}))
-        _axis = Axis(name="group", nodes=tuple(range(6)))
-        _features = ("x", "intercept")
-        _large_recipe = Pipeline(
-            preprocessing=compose(AddIntercept(name="intercept")),
-            model=RegressionSpec(
-                features=_features, axes=(_axis,),
-                penalties=(
-                    L2(name="shrinkage", weight=0.002, features=_features),
-                    Laplacian(name="smoothing", weight=0.01, graph=Graph.path(axis=_axis), features=_features),
+        with tempfile.TemporaryDirectory(prefix="stratified-large-stream-") as _large_directory:
+            _path = Path(_large_directory) / "large.parquet"
+            _started = time.perf_counter()
+            with _pq.ParquetWriter(
+                _path,
+                _pa.schema([("x", _pa.float64()), ("group", _pa.int64()), ("target", _pa.float64())]),
+            ) as _writer:
+                for _start in range(0, _n_rows, 16_384):
+                    _ids = np.arange(_start, min(_start + 16_384, _n_rows), dtype=np.int64)
+                    _groups = _ids % 6
+                    _x = np.sin(_ids * 0.731) + np.cos(_ids * 0.017)
+                    _y = (1 + 0.4 * np.sin(_groups)) * _x + 0.2 * np.cos(_groups) + 0.1 * np.sin(_ids * 2.31)
+                    _writer.write_table(_pa.table({"x": _x, "group": _groups, "target": _y}))
+            _axis = Axis(name="group", nodes=tuple(range(6)))
+            _features = ("x", "intercept")
+            _large_recipe = Pipeline(
+                preprocessing=compose(AddIntercept(name="intercept")),
+                model=RegressionSpec(
+                    features=_features, axes=(_axis,),
+                    penalties=(
+                        L2(name="shrinkage", weight=0.002, features=_features),
+                        Laplacian(name="smoothing", weight=0.01, graph=Graph.path(axis=_axis), features=_features),
+                    ),
                 ),
-            ),
-        )
-        _large_result = fit_batches(
-            _large_recipe,
-            parquet_source(_path, target="target", batch_size=_batch_rows),
-            solver=QuadraticSolver(linear_solver=ConjugateGradient(tol=1e-8)),
-            options=PreparationOptions(statistics_max_bytes=0, batch_size=_batch_rows),
-        )
-        require_success(_large_result)
-        _record = {
-            "rows": _n_rows, "read batch": _batch_rows,
-            "coefficient count": 12, "Parquet MiB": _path.stat().st_size / 1024 ** 2,
-            "generation + fit seconds": time.perf_counter() - _started,
-            "process high-water RSS MiB": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024,
-            **diagnostics_summary(_large_result.diagnostics),
-            **fit_cost_summary(_large_result),
-        }
-        large_run_output = mo.vstack(
-            [
-                mo.ui.table(pd.DataFrame([_record]).round(4), selection=None, pagination=False),
-                mo.callout(
-                    "The RSS number is this notebook process's high-water mark, including "
-                    "imports and previous cells. It is an observation, not an isolated memory "
-                    "benchmark. The package's separate memory tests compare fresh processes "
-                    "at fixed batch/model sizes as sample count grows.",
-                    kind="info",
-                ),
-            ]
-        )
+            )
+            _large_result = fit_batches(
+                _large_recipe,
+                parquet_source(_path, target="target", batch_size=_batch_rows),
+                solver=QuadraticSolver(linear_solver=ConjugateGradient(tol=1e-8)),
+                options=PreparationOptions(statistics_max_bytes=0, batch_size=_batch_rows),
+            )
+            require_success(_large_result)
+            _record = {
+                "rows": _n_rows, "read batch": _batch_rows,
+                "coefficient count": 12, "Parquet MiB": _path.stat().st_size / 1024 ** 2,
+                "generation + fit seconds": time.perf_counter() - _started,
+                "process high-water RSS MiB": peak_rss_mib(),
+                **diagnostics_summary(_large_result.diagnostics),
+                **fit_cost_summary(_large_result),
+            }
+            large_run_output = mo.vstack(
+                [
+                    mo.ui.table(pd.DataFrame([_record]).round(4), selection=None, pagination=False),
+                    mo.callout(
+                        "The RSS number is this notebook process's high-water mark, including "
+                        "imports and previous cells (unavailable on Windows). It is an observation, not an isolated memory "
+                        "benchmark. The package's separate memory tests compare fresh processes "
+                        "at fixed batch/model sizes as sample count grows.",
+                        kind="info",
+                    ),
+                ]
+            )
     large_run_output
     return
 

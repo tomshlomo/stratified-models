@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import sys
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, version
@@ -74,6 +75,27 @@ class OffsetFeature:
             + self.offset,
         }
         return attrs.evolve(batch, columns=columns)
+
+
+def encode_offset(value: OffsetFeature) -> Mapping[str, str | float]:
+    """The external component's complete, versioned artifact state."""
+    return {"column": value.column, "offset": value.offset}
+
+
+def decode_offset(state: Mapping[str, object]) -> OffsetFeature:
+    """Parse artifact data before constructing the fitted transform."""
+    if set(state) != {"column", "offset"}:
+        raise ValueError("Offset component state requires exactly column and offset.")
+    column, offset = state["column"], state["offset"]
+    if (
+        not isinstance(column, str)
+        or isinstance(offset, bool)
+        or not isinstance(offset, (int, float))
+    ):
+        raise ValueError(
+            "Offset component requires a string column and numeric offset."
+        )
+    return OffsetFeature(column=column, offset=float(offset))
 
 
 def style_axes(
@@ -165,10 +187,56 @@ def fit_cost_summary[T](result: FitResult[T]) -> dict[str, object]:
     }
 
 
-def regression_metrics(y_true: ArrayLike, prediction: ArrayLike) -> dict[str, float]:
-    """Regression metrics with an explicit population mean convention."""
+def peak_rss_mib() -> float | None:
+    """Unix process high-water RSS in MiB; unavailable on Windows."""
+    if sys.platform == "win32":
+        return None
+    import resource
+
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    bytes_used = peak if sys.platform == "darwin" else peak * 1024
+    return bytes_used / (1024 * 1024)
+
+
+def _paired_vectors(
+    y_true: ArrayLike, prediction: ArrayLike
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
     truth = np.asarray(y_true, dtype=float)
     fitted = np.asarray(prediction, dtype=float)
+    if truth.ndim != 1 or fitted.shape != truth.shape or truth.size == 0:
+        raise ValueError(
+            "Metrics require nonempty one-dimensional arrays with matching shapes."
+        )
+    if not np.isfinite(truth).all() or not np.isfinite(fitted).all():
+        raise ValueError("Metrics require finite targets and predictions.")
+    return truth, fitted
+
+
+def _binary_probabilities(
+    y_true: ArrayLike, probabilities: ArrayLike
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    positive = np.asarray(probabilities, dtype=float)
+    if positive.ndim == 2:
+        if positive.shape[1] != 2 or not np.allclose(
+            positive.sum(axis=1), 1.0, rtol=0, atol=1e-8
+        ):
+            raise ValueError(
+                "Binary probability matrices must have two columns whose rows sum to one."
+            )
+        if not np.isfinite(positive).all() or np.any((positive < 0) | (positive > 1)):
+            raise ValueError("Probabilities must be finite and lie in [0, 1].")
+        positive = positive[:, 1]
+    truth, positive = _paired_vectors(y_true, positive)
+    if not np.isin(truth, (0, 1)).all():
+        raise ValueError("Binary targets must use labels 0 and 1.")
+    if np.any((positive < 0) | (positive > 1)):
+        raise ValueError("Probabilities must lie in [0, 1].")
+    return truth, positive
+
+
+def regression_metrics(y_true: ArrayLike, prediction: ArrayLike) -> dict[str, float]:
+    """Regression metrics with an explicit population mean convention."""
+    truth, fitted = _paired_vectors(y_true, prediction)
     squared = (truth - fitted) ** 2
     denominator = float(np.sum((truth - np.mean(truth)) ** 2))
     return {
@@ -184,10 +252,7 @@ def classification_metrics(
     y_true: ArrayLike, probabilities: ArrayLike
 ) -> dict[str, float]:
     """Proper probability scores and a fixed-threshold classification error."""
-    truth = np.asarray(y_true, dtype=float)
-    positive = np.asarray(probabilities, dtype=float)
-    if positive.ndim == 2:
-        positive = positive[:, 1]
+    truth, positive = _binary_probabilities(y_true, probabilities)
     safe = np.clip(positive, 1e-12, 1.0 - 1e-12)
     return {
         "Log loss": float(
@@ -270,10 +335,9 @@ def calibration_bins(
     y_true: ArrayLike, probabilities: ArrayLike, *, bins: int = 8
 ) -> pd.DataFrame:
     """Equal-width calibration bins with counts, omitting empty bins."""
-    truth = np.asarray(y_true, dtype=float)
-    positive = np.asarray(probabilities, dtype=float)
-    if positive.ndim == 2:
-        positive = positive[:, 1]
+    if bins <= 0:
+        raise ValueError("Calibration requires a positive bin count.")
+    truth, positive = _binary_probabilities(y_true, probabilities)
     index = np.minimum((positive * bins).astype(int), bins - 1)
     rows = []
     for bin_index in range(bins):

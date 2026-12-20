@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Generator, Iterator, Mapping, Sequence
 from math import prod
 from types import MappingProxyType, TracebackType
-from typing import Literal, Protocol, Self
+from typing import Literal, Protocol, Self, assert_never
 
 import attrs
 import numpy as np
@@ -22,7 +22,12 @@ from stratified_models.data import (
     readonly_array,
     readonly_float_array,
 )
-from stratified_models.errors import DataValidationError, ReplayError, SchemaError
+from stratified_models.errors import (
+    DataValidationError,
+    ReplayError,
+    SchemaError,
+    ValidationError,
+)
 from stratified_models.prepared import coordinate_key, encode_nodes
 from stratified_models.preprocessing import FittedTransformChain
 from stratified_models.solvers.types import Diagnostics
@@ -32,11 +37,19 @@ from stratified_models.specs import (
     ModelSpec,
     Pipeline,
     RegressionSpec,
+    real_float,
 )
 
 
 def _weights(values: Mapping[str, float]) -> Mapping[str, float]:
-    return MappingProxyType({name: float(value) for name, value in values.items()})
+    try:
+        return MappingProxyType(
+            {name: real_float(value) for name, value in values.items()}
+        )
+    except ValidationError as error:
+        raise DataValidationError(
+            "fitted penalty weights must be real scalars"
+        ) from error
 
 
 def _validate(
@@ -80,6 +93,10 @@ def _scores(
     if missing:
         raise SchemaError(f"missing prediction features: {sorted(missing)}")
     try:
+        if any(np.iscomplexobj(batch.columns[name]) for name in predictor.features):
+            raise DataValidationError(
+                "prediction features must be real numerical columns"
+            )
         x = np.column_stack(
             [
                 np.asarray(batch.columns[name], dtype=np.float64)
@@ -152,6 +169,13 @@ def _stream(
 ) -> Generator[PredictionBatch]:
     snapshot = source.snapshot_id
     columns = tuple(source.column_names)
+    expected_rows = source.n_rows
+    output = predictor.transformers.output_columns(columns)
+    missing = set(
+        (*predictor.features, *(axis.name for axis in predictor.axes))
+    ).difference(output)
+    if missing:
+        raise SchemaError(f"missing prediction columns: {sorted(missing)}")
     count = 0
     iterator = source.batches()
     try:
@@ -172,16 +196,20 @@ def _stream(
                 values = np.column_stack((1.0 - positive, positive))
             elif kind == "label":
                 values = (expit(scores) >= threshold).astype(np.int64)
-            else:
+            elif kind == "score":
                 values = scores
+            else:
+                assert_never(kind)
             count += len(batch.row_ids)
             yield PredictionBatch(row_ids=batch.row_ids, values=values)
         if (
             source.snapshot_id != snapshot
-            or source.n_rows is not None
-            and count != source.n_rows
+            or expected_rows is not None
+            and count != expected_rows
         ):
             raise ReplayError("prediction source differs from its declared snapshot")
+        if tuple(source.column_names) != columns:
+            raise SchemaError("prediction source schema changed during reading")
     finally:
         iterator.close()
 
@@ -202,7 +230,11 @@ def _in_memory(
     if not chunks:
         if kind == "probability":
             return np.empty((0, 2))
-        return np.empty(0, dtype=np.int64 if kind == "label" else np.float64)
+        if kind == "label":
+            return np.empty(0, dtype=np.int64)
+        if kind == "score":
+            return np.empty(0, dtype=np.float64)
+        assert_never(kind)
     return np.concatenate(chunks)
 
 

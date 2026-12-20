@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import cast, overload
+from typing import assert_never, cast, overload
 
 import attrs
 import numpy as np
@@ -32,6 +32,7 @@ from stratified_models.preprocessing import (
     FittedTransformChain,
 )
 from stratified_models.solvers import SolverCache, solve
+from stratified_models.solvers.engine import validate_solver
 from stratified_models.solvers.types import (
     ADMMContinuation,
     Diagnostics,
@@ -40,11 +41,13 @@ from stratified_models.solvers.types import (
     Solver,
 )
 from stratified_models.specs import (
+    L1,
     BinaryLogisticSpec,
     ModelSpec,
     Pipeline,
     RegressionSpec,
     WeightRef,
+    real_float,
 )
 
 
@@ -231,7 +234,7 @@ def _weights(
             if name in seen or name not in result:
                 raise ValidationError(f"unknown or duplicate penalty override {name!r}")
             seen.add(name)
-            weight = float(value)
+            weight = real_float(value)
             if not np.isfinite(weight) or weight < 0:
                 raise ValidationError(
                     "penalty overrides must be finite and nonnegative"
@@ -250,8 +253,8 @@ class SolveSession[M: ModelSpec]:
         solver: Solver,
         cache: SolverCache | None = None,
     ) -> None:
-        self._prepared = prepared
-        self._solver = solver
+        self._prepared: PreparedProblem[M] = prepared
+        self._solver: Solver = solver
         self._cache = SolverCache() if cache is None else cache
         self._initial: NDArray[np.float64] | None = None
         self._state: ADMMContinuation | None = None
@@ -316,7 +319,8 @@ class SolveSession[M: ModelSpec]:
                 preparation=self.prepared.preparation,
             )
         problem = self.prepared
-        if isinstance(problem.pipeline.model, RegressionSpec):
+        model = cast(ModelSpec, problem.pipeline.model)
+        if isinstance(model, RegressionSpec):
             predictor: FittedPredictor = FittedRegressor(
                 pipeline=cast(Pipeline[RegressionSpec], problem.pipeline),
                 transformers=problem.transformers,
@@ -324,7 +328,7 @@ class SolveSession[M: ModelSpec]:
                 weights=weights,
                 training_diagnostics=outcome.diagnostics,
             )
-        else:
+        elif isinstance(model, BinaryLogisticSpec):
             predictor = FittedBinaryClassifier(
                 pipeline=cast(Pipeline[BinaryLogisticSpec], problem.pipeline),
                 transformers=problem.transformers,
@@ -332,6 +336,8 @@ class SolveSession[M: ModelSpec]:
                 weights=weights,
                 training_diagnostics=outcome.diagnostics,
             )
+        else:
+            assert_never(model)
         self._initial = outcome.coefficients
         self._state = outcome.state
         return FitSuccess(
@@ -377,6 +383,14 @@ def fit(
     cache: SolverCache | None = None,
     feature_names: Sequence[str] | None = None,
 ) -> FitResult[FittedPredictor]:
+    validate_solver(
+        solver,
+        task=pipeline.model.task,
+        has_l1=any(
+            isinstance(penalty, L1) and penalty.weight > 0
+            for penalty in pipeline.model.penalties
+        ),
+    )
     prepared = prepare(pipeline, X, y, options=options, feature_names=feature_names)
     return SolveSession(prepared, solver=solver, cache=cache).solve()
 
@@ -411,6 +425,14 @@ def fit_batches(
     options: PreparationOptions | None = None,
     cache: SolverCache | None = None,
 ) -> FitResult[FittedPredictor]:
+    validate_solver(
+        solver,
+        task=pipeline.model.task,
+        has_l1=any(
+            isinstance(penalty, L1) and penalty.weight > 0
+            for penalty in pipeline.model.penalties
+        ),
+    )
     return SolveSession(
         prepare_batches(pipeline, source, options=options), solver=solver, cache=cache
     ).solve()

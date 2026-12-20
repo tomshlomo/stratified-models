@@ -14,11 +14,16 @@ import os
 import tempfile
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
-from typing import Protocol, cast
+from typing import Protocol, cast, get_origin
 
+import attrs
+import cattrs
 import numpy as np
+from cattrs.errors import ForbiddenExtraKeysError
+from cattrs.gen import make_dict_structure_fn
+from cattrs.strategies import configure_tagged_union
 from numpy.typing import NDArray
 
 from stratified_models.errors import ArtifactError, ValidationError
@@ -72,15 +77,19 @@ class Codec(Protocol):
     def decode_value(self, state: Mapping[str, JsonValue]) -> object: ...
 
 
-@dataclass(frozen=True, kw_only=True)
+@attrs.frozen(kw_only=True)
 class ComponentCodec[T]:
     name: str
     component_type: type[T]
     encode: Callable[[T], Mapping[str, JsonValue]]
     decode: Callable[[Mapping[str, JsonValue]], T]
 
-    def __post_init__(self) -> None:
-        if not self.name or self.name.strip() != self.name:
+    def __attrs_post_init__(self) -> None:
+        if (
+            not isinstance(self.name, str)
+            or not self.name
+            or self.name.strip() != self.name
+        ):
             msg = "A custom codec needs a nonempty, stable name."
             raise ArtifactError(msg)
 
@@ -101,13 +110,15 @@ class ComponentCodec[T]:
         return component
 
 
-@dataclass(frozen=True, kw_only=True)
+@attrs.frozen(kw_only=True)
 class CodecRegistry:
-    codecs: tuple[Codec, ...] = ()
+    codecs: tuple[Codec, ...] = attrs.field(factory=tuple, converter=tuple)
 
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "codecs", tuple(self.codecs))
-        names = [codec.name for codec in self.codecs]
+    def __attrs_post_init__(self) -> None:
+        names = [_string(codec.name, "codec name") for codec in self.codecs]
+        if any(not name or name.strip() != name for name in names):
+            msg = "Custom codecs need nonempty, stable names."
+            raise ArtifactError(msg)
         if len(set(names)) != len(names):
             msg = "Custom codec names must be unique."
             raise ArtifactError(msg)
@@ -121,7 +132,7 @@ class CodecRegistry:
         return {
             "type": "custom",
             "codec": codec.name,
-            "state": dict(codec.encode_value(component)),
+            "state": _mapping(dict(codec.encode_value(component)), "custom state"),
         }
 
     def decode(self, name: str, state: Mapping[str, JsonValue]) -> object:
@@ -156,10 +167,6 @@ def _string(value: object, name: str) -> str:
     return value
 
 
-def _strings(value: object, name: str) -> tuple[str, ...]:
-    return tuple(_string(item, name) for item in _sequence(value, name))
-
-
 def _number(value: object, name: str) -> float:
     if (
         isinstance(value, bool)
@@ -176,6 +183,10 @@ def _integer(value: object, name: str) -> int:
         msg = f"Artifact {name} must be an integer."
         raise ArtifactError(msg)
     return value
+
+
+def _json_float(value: str) -> float:
+    return _number(float(value), "JSON number")
 
 
 def _invalid_json_constant(value: str) -> JsonValue:
@@ -200,10 +211,85 @@ def _node(value: object) -> str | int:
     return value
 
 
-class _Encoder:
-    def __init__(self, registry: CodecRegistry) -> None:
-        self.registry = registry
-        self.arrays: dict[str, NDArray] = {}
+type _BuiltinTransform = (
+    Standardize
+    | FittedStandardize
+    | AddIntercept
+    | FittedAddIntercept
+    | FixedWidthBins
+    | FittedFixedWidthBins
+)
+
+
+@attrs.frozen(kw_only=True)
+class _GraphReference:
+    axis: str
+    edges: tuple[tuple[str | int, str | int, float], ...]
+
+
+def _json_object_hook(
+    hook: Callable[[object, object], object],
+) -> Callable[[object, object], object]:
+    def structure(value: object, target: object) -> object:
+        return hook(_mapping(value, "record"), target)
+
+    return structure
+
+
+def _schema_converter() -> cattrs.Converter:
+    """Keep JSON primitives strict: cattrs' default scalar hooks coerce input."""
+    converter = cattrs.Converter(
+        forbid_extra_keys=True,
+        detailed_validation=False,
+        unstruct_collection_overrides={tuple: list},
+    )
+    converter.register_structure_hook(str, lambda value, _: _string(value, "string"))
+    converter.register_structure_hook(int, lambda value, _: _integer(value, "integer"))
+    converter.register_structure_hook(float, lambda value, _: _number(value, "number"))
+    converter.register_structure_hook(str | int, lambda value, _: _node(value))
+    generating: set[object] = set()
+
+    def is_tuple(target: object) -> bool:
+        return get_origin(target) is tuple and target not in generating
+
+    def tuple_hook(target: object) -> Callable[[object, object], object]:
+        # Delegate tuple arity and elements to cattrs while keeping nested
+        # tuples subject to this same JSON-array boundary.
+        generating.add(target)
+        try:
+            hook = converter.get_structure_hook(target, cache_result=False)
+        finally:
+            generating.remove(target)
+
+        def structure(value: object, expected: object) -> object:
+            return hook(_sequence(value, "tuple"), expected)
+
+        return structure
+
+    def record_hook(target: type[object]) -> Callable[[object, object], object]:
+        hook = make_dict_structure_fn(target, converter)
+
+        def structure(value: object, _: object) -> object:
+            return hook(_mapping(value, "record"))
+
+        return structure
+
+    converter.register_structure_hook_factory(is_tuple, tuple_hook)
+    converter.register_structure_hook_factory(attrs.has, record_hook)
+    return converter
+
+
+def _is_array_type(value: object) -> bool:
+    return value is np.ndarray or get_origin(value) is np.ndarray
+
+
+@attrs.frozen(kw_only=True)
+class _ArtifactState:
+    """Own one artifact's array table and its bidirectional schema converter."""
+
+    registry: CodecRegistry
+    arrays: dict[str, NDArray] = attrs.field(converter=dict)
+    axes: tuple[Axis, ...]
 
     def array(self, value: NDArray, *, name: str | None = None) -> str:
         key = name if name is not None else f"array_{len(self.arrays)}"
@@ -214,161 +300,83 @@ class _Encoder:
         self.arrays[key] = array
         return key
 
+    def _restore_array(self, value: object, _: object) -> NDArray:
+        return self.arrays[_string(value, "array reference")]
+
+    @cached_property
+    def converter(self) -> cattrs.Converter:
+        converter = _schema_converter()
+        converter.register_unstructure_hook_factory(
+            _is_array_type, lambda _: self.array
+        )
+        converter.register_structure_hook_factory(
+            _is_array_type, lambda _: self._restore_array
+        )
+        by_name = {axis.name: axis for axis in self.axes}
+
+        def encode_graph(graph: Graph) -> object:
+            return converter.unstructure(
+                _GraphReference(axis=graph.axis.name, edges=graph.edges)
+            )
+
+        def decode_graph(value: object, _: object) -> Graph:
+            reference = converter.structure(value, _GraphReference)
+            return Graph(axis=by_name[reference.axis], edges=reference.edges)
+
+        converter.register_unstructure_hook(Graph, encode_graph)
+        converter.register_structure_hook(Graph, decode_graph)
+        tags: Mapping[type[object], str] = {
+            L1: "l1",
+            L2: "l2",
+            Laplacian: "laplacian",
+            RegressionSpec: "regression",
+            BinaryLogisticSpec: "binary",
+            Standardize: "standardize",
+            FittedStandardize: "fitted_standardize",
+            AddIntercept: "intercept",
+            FittedAddIntercept: "fitted_intercept",
+            FixedWidthBins: "bins",
+            FittedFixedWidthBins: "fitted_bins",
+        }
+        for union, tag in (
+            (Penalty.__value__, "type"),
+            (ModelSpec.__value__, "task"),
+            (_BuiltinTransform.__value__, "type"),
+        ):
+            configure_tagged_union(
+                union, converter, tag_name=tag, tag_generator=tags.__getitem__
+            )
+            converter.register_structure_hook(
+                union, _json_object_hook(converter.get_structure_hook(union))
+            )
+        return converter
+
     def step(self, step: object) -> dict[str, JsonValue]:
-        if isinstance(step, FittedStandardize):
-            return {
-                "type": "fitted_standardize",
-                "columns": list(step.columns),
-                "means": self.array(step.means),
-                "scales": self.array(step.scales),
-            }
-        if isinstance(step, Standardize):
-            return {"type": "standardize", "columns": list(step.columns)}
-        if isinstance(step, (AddIntercept, FittedAddIntercept)):
-            return {
-                "type": "fitted_intercept"
-                if isinstance(step, FittedAddIntercept)
-                else "intercept",
-                "name": step.name,
-            }
-        if isinstance(step, (FixedWidthBins, FittedFixedWidthBins)):
-            return {
-                "type": "fitted_bins"
-                if isinstance(step, FittedFixedWidthBins)
-                else "bins",
-                "column": step.column,
-                "output": step.output,
-                "origin": step.origin,
-                "width": step.width,
-                "n_bins": step.n_bins,
-            }
+        if isinstance(
+            step,
+            (
+                Standardize,
+                FittedStandardize,
+                AddIntercept,
+                FittedAddIntercept,
+                FixedWidthBins,
+                FittedFixedWidthBins,
+            ),
+        ):
+            return _mapping(
+                self.converter.unstructure(step, unstructure_as=_BuiltinTransform),
+                "transform",
+            )
         return self.registry.encode(step)
 
-
-def _model_manifest(model: ModelSpec) -> dict[str, JsonValue]:
-    penalties: list[JsonValue] = []
-    for penalty in model.penalties:
-        item: dict[str, JsonValue] = {
-            "type": "l1"
-            if isinstance(penalty, L1)
-            else "l2"
-            if isinstance(penalty, L2)
-            else "laplacian",
-            "name": penalty.name,
-            "weight": penalty.weight,
-            "features": list(penalty.features),
-        }
-        if isinstance(penalty, Laplacian):
-            item["graph"] = {
-                "axis": penalty.graph.axis.name,
-                "edges": [list(edge) for edge in penalty.graph.edges],
-            }
-        penalties.append(item)
-    return {
-        "task": model.task,
-        "features": list(model.features),
-        "axes": [{"name": axis.name, "nodes": list(axis.nodes)} for axis in model.axes],
-        "penalties": penalties,
-    }
-
-
-def _decode_model(value: object) -> ModelSpec:
-    state = _mapping(value, "model")
-    axes: list[Axis] = []
-    for item in _sequence(state["axes"], "axes"):
-        axis = _mapping(item, "axis")
-        axes.append(
-            Axis(
-                name=_string(axis["name"], "axis name"),
-                nodes=tuple(
-                    _node(node) for node in _sequence(axis["nodes"], "axis nodes")
-                ),
+    def decode_step(self, value: object) -> object:
+        state = _mapping(value, "transform")
+        if state.get("type") == "custom":
+            return self.registry.decode(
+                _string(state["codec"], "custom codec"),
+                _mapping(state["state"], "custom state"),
             )
-        )
-    by_name = {axis.name: axis for axis in axes}
-    penalties: list[Penalty] = []
-    for item in _sequence(state["penalties"], "penalties"):
-        penalty = _mapping(item, "penalty")
-        name = _string(penalty["name"], "penalty name")
-        weight = _number(penalty["weight"], "penalty weight")
-        features = _strings(penalty["features"], "penalty features")
-        if penalty["type"] == "l1":
-            penalties.append(L1(name=name, weight=weight, features=features))
-        elif penalty["type"] == "l2":
-            penalties.append(L2(name=name, weight=weight, features=features))
-        elif penalty["type"] == "laplacian":
-            graph = _mapping(penalty["graph"], "graph")
-            axis_name = _string(graph["axis"], "graph axis")
-            edges = []
-            for edge in _sequence(graph["edges"], "graph edges"):
-                parts = _sequence(edge, "graph edge")
-                if len(parts) != 3:
-                    msg = "Artifact graph edges need two nodes and one weight."
-                    raise ArtifactError(msg)
-                edges.append(
-                    (_node(parts[0]), _node(parts[1]), _number(parts[2], "edge weight"))
-                )
-            penalties.append(
-                Laplacian(
-                    name=name,
-                    weight=weight,
-                    features=features,
-                    graph=Graph(axis=by_name[axis_name], edges=tuple(edges)),
-                )
-            )
-        else:
-            msg = "Unsupported artifact penalty type."
-            raise ArtifactError(msg)
-    features = _strings(state["features"], "features")
-    if state["task"] == "regression":
-        return RegressionSpec(
-            features=features, axes=tuple(axes), penalties=tuple(penalties)
-        )
-    if state["task"] == "binary":
-        return BinaryLogisticSpec(
-            features=features, axes=tuple(axes), penalties=tuple(penalties)
-        )
-    msg = "Unsupported artifact prediction task."
-    raise ArtifactError(msg)
-
-
-def _decode_step(
-    value: object, arrays: Mapping[str, NDArray], registry: CodecRegistry
-) -> object:
-    state = _mapping(value, "transform")
-    kind = state["type"]
-    if kind in {"standardize", "fitted_standardize"}:
-        columns = _strings(state["columns"], "standardization columns")
-        if kind == "standardize":
-            return Standardize(columns=columns)
-        return FittedStandardize(
-            columns=columns,
-            means=arrays[_string(state["means"], "means array")],
-            scales=arrays[_string(state["scales"], "scales array")],
-        )
-    if kind in {"intercept", "fitted_intercept"}:
-        name = _string(state["name"], "intercept name")
-        return (
-            AddIntercept(name=name)
-            if kind == "intercept"
-            else FittedAddIntercept(name=name)
-        )
-    if kind in {"bins", "fitted_bins"}:
-        constructor = FixedWidthBins if kind == "bins" else FittedFixedWidthBins
-        return constructor(
-            column=_string(state["column"], "bin column"),
-            output=_string(state["output"], "bin output"),
-            origin=_number(state["origin"], "bin origin"),
-            width=_number(state["width"], "bin width"),
-            n_bins=_integer(state["n_bins"], "bin count"),
-        )
-    if kind == "custom":
-        return registry.decode(
-            _string(state["codec"], "custom codec"),
-            _mapping(state["state"], "custom state"),
-        )
-    msg = "Unsupported artifact transform type."
-    raise ArtifactError(msg)
+        return self.converter.structure(state, _BuiltinTransform.__value__)
 
 
 def _atomic_write(path: Path, content: bytes) -> None:
@@ -403,7 +411,9 @@ def save_artifact(
     ):
         msg = "Artifact already exists; pass overwrite=True to replace it."
         raise ArtifactError(msg)
-    encoder = _Encoder(registry)
+    encoder = _ArtifactState(
+        registry=registry, arrays={}, axes=predictor.pipeline.model.axes
+    )
     encoder.array(predictor.coefficients, name="coefficients")
     preprocessing = [
         encoder.step(step) for step in predictor.pipeline.preprocessing.steps
@@ -419,7 +429,9 @@ def save_artifact(
     manifest = {
         "format": _FORMAT,
         "version": _VERSION,
-        "model": _model_manifest(predictor.pipeline.model),
+        "model": encoder.converter.unstructure(
+            predictor.pipeline.model, unstructure_as=ModelSpec
+        ),
         "preprocessing": preprocessing,
         "transformers": fitted,
         "weights": dict(predictor.weights),
@@ -512,15 +524,25 @@ def _checked_arrays(
     return arrays
 
 
+def _read_bounded(path: Path, limit: int, kind: str) -> bytes:
+    # Bound the read itself so a changing file cannot bypass a prior size check.
+    with path.open("rb") as stream:
+        payload = stream.read(limit + 1)
+    if len(payload) > limit:
+        msg = f"Artifact {kind} exceeds its supported byte budget."
+        raise ArtifactError(msg)
+    return payload
+
+
 def _load(path: Path, registry: CodecRegistry, max_bytes: int) -> Predictor:
     manifest_path = path / "manifest.json"
-    if manifest_path.stat().st_size > _MAX_MANIFEST_BYTES:
-        msg = "Artifact manifest exceeds the supported size."
-        raise ArtifactError(msg)
     manifest = _mapping(
         json.loads(
-            manifest_path.read_text(encoding="utf-8"),
+            _read_bounded(manifest_path, _MAX_MANIFEST_BYTES, "manifest").decode(
+                "utf-8"
+            ),
             parse_constant=_invalid_json_constant,
+            parse_float=_json_float,
             object_pairs_hook=_unique_json_object,
         ),
         "manifest",
@@ -536,17 +558,18 @@ def _load(path: Path, registry: CodecRegistry, max_bytes: int) -> Predictor:
         msg = "Artifact payload must be arrays.npz in the artifact directory."
         raise ArtifactError(msg)
     payload_path = path / "arrays.npz"
-    if payload_path.stat().st_size > max_bytes:
-        msg = "Artifact payload exceeds the configured memory budget."
-        raise ArtifactError(msg)
-    payload = payload_path.read_bytes()
+    payload = _read_bounded(payload_path, max_bytes, "payload")
     if hashlib.sha256(payload).hexdigest() != payload_description["sha256"]:
         msg = "Artifact payload checksum does not match its manifest."
         raise ArtifactError(msg)
     arrays = _checked_arrays(payload, manifest["arrays"], max_bytes)
-    model = _decode_model(manifest["model"])
+    model_state = _mapping(manifest["model"], "model")
+    axes = _schema_converter().structure(model_state["axes"], tuple[Axis, ...])
+    decoder = _ArtifactState(registry=registry, arrays=arrays, axes=axes)
+    model: object = decoder.converter.structure(model_state, ModelSpec.__value__)
+    assert isinstance(model, (RegressionSpec, BinaryLogisticSpec))
     recipe_steps = tuple(
-        _decode_step(step, arrays, registry)
+        decoder.decode_step(step)
         for step in _sequence(manifest["preprocessing"], "preprocessing")
     )
     if any(
@@ -558,7 +581,7 @@ def _load(path: Path, registry: CodecRegistry, max_bytes: int) -> Predictor:
         )
         raise ArtifactError(msg)
     fitted_steps = tuple(
-        _decode_step(step, arrays, registry)
+        decoder.decode_step(step)
         for step in _sequence(manifest["transformers"], "transformers")
     )
     if any(not isinstance(step, FittedTransform) for step in fitted_steps):
@@ -627,6 +650,8 @@ def load_artifact(
         EOFError,
         RecursionError,
         zipfile.BadZipFile,
+        NotImplementedError,
+        ForbiddenExtraKeysError,
         ValidationError,
     ) as error:
         msg = f"Invalid prediction artifact: {error}"

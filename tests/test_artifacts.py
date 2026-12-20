@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import struct
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -190,3 +192,101 @@ def test_custom_components_require_an_explicit_registry(tmp_path: Path) -> None:
         load_regressor(path)
     restored = load_regressor(path, registry=registry)
     np.testing.assert_array_equal(restored.predict({"x": np.array([1.0])}), [9.0])
+
+
+def test_artifact_from_before_schema_refactor_remains_readable() -> None:
+    restored = load_regressor(Path(__file__).parent / "fixtures" / "artifact_v1")
+    data = {"x": np.array([1.0, 4.0]), "position": np.array([0.2, 1.3])}
+    np.testing.assert_allclose(restored.predict(data), [5.0 / 3.0, -7.0 / 3.0])
+    assert dict(restored.weights) == {"sparse": 0.4, "ridge": 0.5, "smooth": 0.6}
+
+
+@pytest.fixture
+def artifact_path(tmp_path: Path) -> Path:
+    return save_artifact(_predictor(), tmp_path / "predictor")
+
+
+@pytest.mark.parametrize(
+    ("keys", "value"),
+    [
+        (("model", "unexpected"), True),
+        (("model", "features"), [123]),
+        (("model", "penalties", 0, "weight"), True),
+        (("model", "axes", 0, "nodes"), [False, 1]),
+        (("preprocessing", 0, "n_bins"), 2.5),
+        (("transformers", 1, "means"), 42),
+        (("transformers", 2, "unexpected"), "ignored before"),
+    ],
+)
+def test_artifact_schema_rejects_coercion_and_unknown_fields(
+    artifact_path: Path, keys: tuple[str | int, ...], value: object
+) -> None:
+    manifest_path = artifact_path / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    parent = manifest
+    for key in keys[:-1]:
+        parent = parent[key]
+    parent[keys[-1]] = value
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(ArtifactError):
+        load_artifact(artifact_path)
+
+
+@pytest.mark.parametrize(
+    ("keys", "value", "expected"),
+    [
+        (("model", "axes"), {}, "JSON array"),
+        (("model", "axes"), ["not a record"], "JSON object"),
+        (("model", "axes", 0, "nodes"), "01", "JSON array"),
+        (("model", "penalties"), ["l1"], "JSON object"),
+        (("model", "penalties", 2, "graph"), "not a record", "JSON object"),
+        (("model", "penalties", 2, "graph", "edges"), {}, "JSON array"),
+        (("model", "penalties", 2, "graph", "edges"), ["011"], "JSON array"),
+        (("preprocessing", 1, "columns"), "x", "JSON array"),
+        (("transformers", 1, "columns"), {"x": 1}, "JSON array"),
+    ],
+)
+def test_artifact_collections_and_records_require_json_containers(
+    artifact_path: Path,
+    keys: tuple[str | int, ...],
+    value: object,
+    expected: str,
+) -> None:
+    manifest_path = artifact_path / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    parent = manifest
+    for key in keys[:-1]:
+        parent = parent[key]
+    parent[keys[-1]] = value
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(ArtifactError, match=expected):
+        load_artifact(artifact_path)
+
+
+@pytest.mark.parametrize("edge", [[0, 1], [0, 1, 1.0, 2.0]])
+def test_artifact_fixed_length_edge_tuples_keep_library_arity_validation(
+    artifact_path: Path, edge: list[int | float]
+) -> None:
+    manifest_path = artifact_path / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["model"]["penalties"][2]["graph"]["edges"] = [edge]
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(ArtifactError):
+        load_artifact(artifact_path)
+
+
+def test_unsupported_array_compression_has_an_artifact_error(
+    artifact_path: Path,
+) -> None:
+    payload_path = artifact_path / "arrays.npz"
+    payload = bytearray(payload_path.read_bytes())
+    # Corrupt the ZIP method in both headers while retaining a valid ZIP layout.
+    struct.pack_into("<H", payload, 8, 99)
+    struct.pack_into("<H", payload, payload.index(b"PK\x01\x02") + 10, 99)
+    payload_path.write_bytes(payload)
+    manifest_path = artifact_path / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["payload"]["sha256"] = hashlib.sha256(payload).hexdigest()
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(ArtifactError, match="compression"):
+        load_artifact(artifact_path)

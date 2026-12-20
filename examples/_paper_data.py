@@ -9,14 +9,29 @@ import os
 import tempfile
 import urllib.request
 import zipfile
+from collections.abc import Sequence
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal
+from typing import Literal, assert_never
 
 import attrs
 import numpy as np
 import pandas as pd
 from numpy.typing import NDArray
+
+from stratified_models import (
+    L2,
+    AddIntercept,
+    Axis,
+    BinaryLogisticSpec,
+    FixedWidthBins,
+    Graph,
+    Laplacian,
+    Pipeline,
+    RegressionSpec,
+    Standardize,
+    compose,
+)
 
 PAPER_URL = "https://web.stanford.edu/~boyd/papers/pdf/strat_models.pdf"
 AUTHOR_COMMIT = "0108114afe1265262f345bf93a5bc147f6cb146c"
@@ -24,6 +39,7 @@ AUTHOR_CODE_URL = (
     f"https://github.com/cvxgrp/strat_models/tree/{AUTHOR_COMMIT}/examples"
 )
 MAX_ARCHIVE_BYTES = 12_000_000
+type PaperModel = Literal["Common", "Separate", "Stratified"]
 HOUSE_FEATURES = (
     "bedrooms",
     "bathrooms",
@@ -61,6 +77,19 @@ class DataArtifact:
     license_name: str
     license_url: str
 
+    def __attrs_post_init__(self) -> None:
+        # The reviewed ZIP member doubles as the local cache filename.
+        if (
+            not self.member
+            or self.member in {".", ".."}
+            or any(character in self.member for character in ("/", "\\", "\0", ":"))
+        ):
+            raise ValueError("artifact.member must be a single cache filename")
+        if len(self.sha256) != 64 or any(
+            character not in "0123456789abcdef" for character in self.sha256
+        ):
+            raise ValueError("artifact.sha256 must be a lowercase SHA-256 digest")
+
 
 MESOTHELIOMA = DataArtifact(
     name="mesothelioma",
@@ -95,20 +124,47 @@ class Provenance:
         return attrs.asdict(self)
 
 
-@attrs.frozen(kw_only=True)
+def _copy_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.copy(deep=True)
+
+
+@attrs.frozen(kw_only=True, eq=False)
 class PaperDataset:
     name: str
-    frame: pd.DataFrame
+    _frame: pd.DataFrame = attrs.field(alias="frame", converter=_copy_frame)
     features: tuple[str, ...]
     provenance: Provenance
 
+    def __attrs_post_init__(self) -> None:
+        if self._frame.empty or not self._frame.columns.is_unique:
+            raise DataIntegrityError(
+                "A paper dataset requires nonempty data with unique columns"
+            )
+        if not self.features or len(set(self.features)) != len(self.features):
+            raise DataIntegrityError("A paper dataset requires distinct feature names")
+        if "target" in self.features or not {*self.features, "target"}.issubset(
+            self._frame.columns
+        ):
+            raise DataIntegrityError(
+                "A paper dataset requires feature columns and a separate target"
+            )
+        if self.provenance.n_used != len(self._frame):
+            raise DataIntegrityError(
+                "Paper dataset row count disagrees with its provenance"
+            )
+
+    @property
+    def frame(self) -> pd.DataFrame:
+        """A detached analysis frame; edits cannot change the reviewed snapshot."""
+        return self._frame.copy(deep=True)
+
     @property
     def x(self) -> pd.DataFrame:
-        return self.frame.drop(columns="target").copy()
+        return self._frame.drop(columns="target").copy()
 
     @property
     def y(self) -> NDArray[np.float64]:
-        return self.frame["target"].to_numpy(dtype=np.float64, copy=True)
+        return self._frame["target"].to_numpy(dtype=np.float64, copy=True)
 
 
 def verified_bytes(content: bytes, artifact: DataArtifact) -> bytes:
@@ -123,12 +179,37 @@ def verified_bytes(content: bytes, artifact: DataArtifact) -> bytes:
 
 
 def extract_verified(archive: bytes, artifact: DataArtifact) -> bytes:
-    with zipfile.ZipFile(io.BytesIO(archive)) as zipped:
-        member = zipped.getinfo(artifact.member)
-        if member.file_size > MAX_ARCHIVE_BYTES:
-            message = f"{artifact.name} exceeds the notebook data size limit"
-            raise DataIntegrityError(message)
-        return verified_bytes(zipped.read(member), artifact)
+    if len(archive) > MAX_ARCHIVE_BYTES:
+        raise DataIntegrityError(
+            f"{artifact.name} exceeds the notebook archive size limit"
+        )
+    try:
+        with zipfile.ZipFile(io.BytesIO(archive)) as zipped:
+            matches = [
+                entry
+                for entry in zipped.infolist()
+                if entry.filename == artifact.member
+            ]
+            if len(matches) != 1:
+                raise DataIntegrityError(
+                    f"{artifact.name} archive must contain exactly one {artifact.member!r} member"
+                )
+            member = matches[0]
+            if member.file_size > MAX_ARCHIVE_BYTES:
+                raise DataIntegrityError(
+                    f"{artifact.name} exceeds the notebook data size limit"
+                )
+            with zipped.open(member) as content:
+                raw = content.read(MAX_ARCHIVE_BYTES + 1)
+            if len(raw) > MAX_ARCHIVE_BYTES:
+                raise DataIntegrityError(
+                    f"{artifact.name} exceeds the notebook data size limit"
+                )
+            return verified_bytes(raw, artifact)
+    except (zipfile.BadZipFile, RuntimeError, NotImplementedError) as error:
+        raise DataIntegrityError(
+            f"{artifact.name} is not a readable unencrypted ZIP archive"
+        ) from error
 
 
 def fetch_artifact(
@@ -140,7 +221,13 @@ def fetch_artifact(
     """Use a checked local snapshot, downloading only after explicit opt-in."""
     destination = cache_dir / artifact.member
     if destination.exists():
-        return verified_bytes(destination.read_bytes(), artifact)
+        with destination.open("rb") as cached:
+            content = cached.read(MAX_ARCHIVE_BYTES + 1)
+        if len(content) > MAX_ARCHIVE_BYTES:
+            raise DataIntegrityError(
+                f"{artifact.name} cached snapshot exceeds the data size limit"
+            )
+        return verified_bytes(content, artifact)
     if not allow_download:
         message = (
             f"{artifact.name} is not cached. Enable the notebook's explicit data download "
@@ -170,25 +257,52 @@ def fetch_artifact(
     return raw
 
 
+def _numeric_frame(
+    raw: pd.DataFrame, *, required: Sequence[str], name: str
+) -> pd.DataFrame:
+    """Parse source data before filtering so malformed rows cannot disappear."""
+    if not raw.columns.is_unique or not all(
+        isinstance(column, str) for column in raw.columns
+    ):
+        raise DataIntegrityError(
+            f"{name} snapshot must have unique string column names"
+        )
+    missing = set(required) - set(raw.columns)
+    if missing:
+        raise DataIntegrityError(
+            f"{name} snapshot is missing columns: {sorted(missing)}"
+        )
+    if raw.empty:
+        raise DataIntegrityError(f"{name} snapshot is empty")
+    try:
+        data = raw.apply(pd.to_numeric, errors="raise")
+        finite = np.isfinite(data.to_numpy(dtype=float)).all()
+    except (TypeError, ValueError) as error:
+        raise DataIntegrityError(
+            f"{name} snapshot contains nonnumeric values"
+        ) from error
+    if not finite:
+        raise DataIntegrityError(
+            f"{name} snapshot contains nonfinite or missing values"
+        )
+    return data
+
+
 def prepare_mesothelioma(raw: pd.DataFrame, *, sha256: str) -> PaperDataset:
     """Apply declared categorical domains; fitted scaling remains inside each CV fold."""
     data = raw.copy(deep=True)
+    if not all(isinstance(column, str) for column in data.columns):
+        raise DataIntegrityError("Mesothelioma snapshot must have string column names")
     data.columns = data.columns.str.strip()
-    required = {
+    required = (
         "age",
         "gender",
         "diagnosis method",
         "class of diagnosis",
         "glucose",
         *MESOTHELIOMA_CATEGORIES,
-    }
-    if not required.issubset(data.columns):
-        message = f"Mesothelioma snapshot is missing columns: {sorted(required - set(data.columns))}"
-        raise DataIntegrityError(message)
-    data = data.apply(pd.to_numeric, errors="raise")
-    if data.isna().any().any():
-        message = "Mesothelioma snapshot contains missing values"
-        raise DataIntegrityError(message)
+    )
+    data = _numeric_frame(data, required=required, name="Mesothelioma")
     ages = data["age"].to_numpy(dtype=float)
     if not np.all((ages == np.floor(ages)) & (ages >= 19) & (ages <= 85)):
         message = (
@@ -247,17 +361,25 @@ def load_mesothelioma(*, cache_dir: Path, allow_download: bool) -> PaperDataset:
 
 
 def prepare_house_prices(raw: pd.DataFrame, *, sha256: str) -> PaperDataset:
-    required = {"price", "lat", "long", *HOUSE_FEATURES}
-    if not required.issubset(raw.columns):
-        message = f"King County snapshot is missing columns: {sorted(required - set(raw.columns))}"
-        raise DataIntegrityError(message)
-    frame = raw.loc[
-        raw["long"] <= -121.6, [*HOUSE_FEATURES, "lat", "long", "price"]
-    ].copy()
-    numeric = frame.to_numpy(dtype=float)
-    if not np.isfinite(numeric).all() or np.any(frame["price"].to_numpy() <= 0):
+    required = (*HOUSE_FEATURES, "lat", "long", "price")
+    # Ignore unrelated metadata (e.g. sale dates), but parse every used row
+    # before applying the paper's geographic selection.
+    if not raw.columns.is_unique:
+        raise DataIntegrityError("King County snapshot must have unique column names")
+    missing = set(required) - set(raw.columns)
+    if missing:
+        raise DataIntegrityError(
+            f"King County snapshot is missing columns: {sorted(missing)}"
+        )
+    numeric = _numeric_frame(
+        raw.loc[:, list(required)], required=required, name="King County"
+    )
+    if np.any(numeric["price"].to_numpy() <= 0):
         message = "King County features must be finite and prices strictly positive"
         raise DataIntegrityError(message)
+    frame = numeric.loc[numeric["long"] <= -121.6].copy()
+    if frame.empty:
+        raise DataIntegrityError("King County geographic selection contains no rows")
     for column, domain in (("lat", HOUSE_LATITUDE), ("long", HOUSE_LONGITUDE)):
         if not frame[column].between(*domain, inclusive="both").all():
             message = f"King County {column} lies outside the reviewed fixed geographic domain"
@@ -396,6 +518,144 @@ def inclusive_bin_width(domain: tuple[float, float], *, n_bins: int) -> float:
         raise ValueError(message)
     expanded_upper = float(np.nextafter(np.nextafter(upper, np.inf), np.inf))
     return (expanded_upper - lower) / n_bins
+
+
+def mesothelioma_recipe(
+    model_name: PaperModel,
+    *,
+    features: Sequence[str],
+    age_nodes: Sequence[int],
+    n_train: int,
+    multiplier: float,
+    graph_scale: float,
+    penalize_intercept: bool,
+) -> Pipeline[BinaryLogisticSpec]:
+    """Compose the classification experiment's declared sum-to-mean conventions."""
+    if not math.isfinite(graph_scale) or graph_scale < 0:
+        raise ValueError("graph_scale must be finite and nonnegative")
+    match model_name:
+        case "Common":
+            local = 0.004
+        case "Separate":
+            local = 12.9
+        case "Stratified":
+            local = 0.52
+        case _:
+            assert_never(model_name)
+    covariates = tuple(features)
+    coefficients = (*covariates, "intercept")
+    penalties: list[L2 | Laplacian] = [
+        L2(
+            name="local_l2",
+            weight=mean_penalty_weight(
+                local * multiplier, n_train=n_train, loss_multiplier=1.0
+            ),
+            features=coefficients if penalize_intercept else covariates,
+        )
+    ]
+    axes: tuple[Axis, ...] = ()
+    if model_name != "Common":
+        sex = Axis(name="sex", nodes=("Male", "Female"))
+        age = Axis(name="age", nodes=tuple(age_nodes))
+        axes = (sex, age)
+        if model_name == "Stratified":
+            for name, axis, weight in (
+                ("sex_graph", sex, 10.0),
+                ("age_graph", age, 500.0),
+            ):
+                penalties.append(
+                    Laplacian(
+                        name=name,
+                        graph=Graph.path(axis=axis),
+                        features=coefficients,
+                        weight=mean_penalty_weight(
+                            weight * graph_scale * multiplier,
+                            n_train=n_train,
+                            loss_multiplier=1.0,
+                        ),
+                    )
+                )
+    return Pipeline(
+        preprocessing=compose(
+            Standardize(columns=covariates), AddIntercept(name="intercept")
+        ),
+        model=BinaryLogisticSpec(
+            features=coefficients, axes=axes, penalties=tuple(penalties)
+        ),
+    )
+
+
+def house_price_recipe(
+    model_name: PaperModel,
+    *,
+    features: Sequence[str],
+    grid_size: int,
+    n_train: int,
+    multiplier: float,
+    graph_scale: float,
+) -> Pipeline[RegressionSpec]:
+    """Compose fixed geography and the paper's half-squared-loss normalization."""
+    match model_name:
+        case "Common" | "Separate" | "Stratified":
+            pass
+        case _:
+            assert_never(model_name)
+    if not math.isfinite(graph_scale) or graph_scale < 0:
+        raise ValueError("graph_scale must be finite and nonnegative")
+    covariates = tuple(features)
+    coefficients = (*covariates, "intercept")
+    penalties: list[L2 | Laplacian] = [
+        L2(
+            name="local_l2",
+            features=covariates,
+            weight=mean_penalty_weight(
+                0.001 * multiplier, n_train=n_train, loss_multiplier=0.5
+            ),
+        )
+    ]
+    axes: tuple[Axis, ...] = ()
+    steps: list[FixedWidthBins | Standardize | AddIntercept] = []
+    if model_name != "Common":
+        latitude = Axis(name="latitude_bin", nodes=tuple(range(grid_size)))
+        longitude = Axis(name="longitude_bin", nodes=tuple(range(grid_size)))
+        axes = (latitude, longitude)
+        for column, output, domain in (
+            ("lat", "latitude_bin", HOUSE_LATITUDE),
+            ("long", "longitude_bin", HOUSE_LONGITUDE),
+        ):
+            steps.append(
+                FixedWidthBins(
+                    column=column,
+                    output=output,
+                    origin=domain[0],
+                    width=inclusive_bin_width(domain, n_bins=grid_size),
+                    n_bins=grid_size,
+                )
+            )
+        if model_name == "Stratified":
+            for name, axis in (
+                ("latitude_graph", latitude),
+                ("longitude_graph", longitude),
+            ):
+                penalties.append(
+                    Laplacian(
+                        name=name,
+                        graph=Graph.path(axis=axis),
+                        features=coefficients,
+                        weight=mean_penalty_weight(
+                            18.5 * graph_scale * multiplier,
+                            n_train=n_train,
+                            loss_multiplier=0.5,
+                        ),
+                    )
+                )
+    steps.extend((Standardize(columns=covariates), AddIntercept(name="intercept")))
+    return Pipeline(
+        preprocessing=compose(*steps),
+        model=RegressionSpec(
+            features=coefficients, axes=axes, penalties=tuple(penalties)
+        ),
+    )
 
 
 def binary_metrics(

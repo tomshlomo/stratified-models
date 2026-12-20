@@ -1,0 +1,1 @@
+Version 1 prediction fixture written by commit 39f8289a3631e0477735450c2e7f731fb305ac2e before the PyTom artifact converter refactor. It contains only the two-group synthetic regression predictor from test_artifacts.py; no training samples. The regression test checks prediction compatibility independently of the current writer.

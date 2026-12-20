@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import argparse
 import html
+import math
 import os
 import shutil
 import socket
 import subprocess
 import sys
+from collections.abc import Mapping, Sequence
 from importlib.metadata import version
 from importlib.resources import as_file, files
 from pathlib import Path
@@ -59,10 +61,10 @@ def _environment(root: Path) -> dict[str, str]:
 
 
 def _run(
-    arguments: list[str],
+    arguments: Sequence[str],
     *,
     root: Path,
-    env: dict[str, str],
+    env: Mapping[str, str],
     timeout: float,
 ) -> None:
     try:
@@ -76,7 +78,7 @@ def _run(
         raise SystemExit(error.returncode) from error
 
 
-def _write_index(output_dir: Path, notebooks: list[Path]) -> None:
+def _write_index(output_dir: Path, notebooks: Sequence[Path]) -> None:
     titles = {
         "01_graph_regression": "Graph regression and borrowing strength",
         "02_mesothelioma": "Mesothelioma classification",
@@ -113,7 +115,7 @@ are bundled locally.</p>
     (output_dir / "index.html").write_text(document, encoding="utf-8")
 
 
-def _bundle_assets(output_dir: Path, notebooks: list[Path]) -> None:
+def _bundle_assets(output_dir: Path, notebooks: Sequence[Path]) -> None:
     """Use the installed frontend so rendered previews work without a CDN."""
     resources = files("marimo").joinpath("_static")
     with as_file(resources) as static_directory:
@@ -129,27 +131,35 @@ def _bundle_assets(output_dir: Path, notebooks: list[Path]) -> None:
     for notebook in notebooks:
         path = output_dir / f"{notebook.stem}.html"
         original = path.read_text(encoding="utf-8")
+        if prefix not in original:
+            raise RuntimeError(
+                f"Cannot bundle {path.name}: the marimo {version('marimo')} frontend "
+                "URL was not found. Review the exporter format before publishing."
+            )
         path.write_text(original.replace(prefix, "_marimo/"), encoding="utf-8")
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("notebooks", nargs="*", type=Path)
-    parser.add_argument("--check-only", action="store_true")
-    parser.add_argument("--output-dir", type=Path, default=Path("notebook_exports"))
-    parser.add_argument("--timeout", type=float, default=60.0)
-    args = parser.parse_args()
-    if args.timeout <= 0:
-        parser.error("--timeout must be positive")
-
+def check_notebooks(
+    notebooks: Sequence[Path],
+    *,
+    output_dir: Path,
+    timeout: float,
+    check_only: bool,
+) -> None:
+    """Check and optionally render explicit notebooks with a finite time budget."""
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be positive and finite")
     root = Path(__file__).resolve().parents[1]
-    notebooks = args.notebooks or sorted((root / "examples").glob("[0-9][0-9]_*.py"))
     if not notebooks:
-        parser.error("No review notebooks were found")
-    notebooks = [path.resolve() for path in notebooks]
+        raise ValueError("No review notebooks were found")
+    notebooks = tuple(path.resolve() for path in notebooks)
+    if len({path.stem for path in notebooks}) != len(notebooks):
+        raise ValueError(
+            "Notebook stems must be unique to avoid overwriting exported HTML"
+        )
     for path in notebooks:
         if not path.is_file():
-            parser.error(f"Notebook does not exist: {path}")
+            raise ValueError(f"Notebook does not exist: {path}")
 
     _check_local_ipc()
     env = _environment(root)
@@ -159,12 +169,12 @@ def main() -> None:
         [*marimo, "check", "--strict", *(str(path) for path in notebooks)],
         root=root,
         env=env,
-        timeout=args.timeout,
+        timeout=timeout,
     )
-    if args.check_only:
+    if check_only:
         return
 
-    output_dir = args.output_dir.resolve()
+    output_dir = output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     for path in notebooks:
         output = output_dir / f"{path.stem}.html"
@@ -182,11 +192,31 @@ def main() -> None:
             ],
             root=root,
             env=env,
-            timeout=args.timeout,
+            timeout=timeout,
         )
     _bundle_assets(output_dir, notebooks)
     _write_index(output_dir, notebooks)
     print(f"Rendered notebooks: {output_dir}", flush=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("notebooks", nargs="*", type=Path)
+    parser.add_argument("--check-only", action="store_true")
+    parser.add_argument("--output-dir", type=Path, default=Path("notebook_exports"))
+    parser.add_argument("--timeout", type=float, default=60.0)
+    args = parser.parse_args()
+    root = Path(__file__).resolve().parents[1]
+    notebooks = args.notebooks or sorted((root / "examples").glob("[0-9][0-9]_*.py"))
+    try:
+        check_notebooks(
+            notebooks,
+            output_dir=args.output_dir,
+            timeout=args.timeout,
+            check_only=args.check_only,
+        )
+    except ValueError as error:
+        parser.error(str(error))
 
 
 if __name__ == "__main__":

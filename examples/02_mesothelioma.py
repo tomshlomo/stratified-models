@@ -48,53 +48,41 @@ def _():
         AUTHOR_CODE_URL,
         MESOTHELIOMA,
         DataIntegrityError,
+        PaperModel,
         binary_metrics,
         load_mesothelioma,
-        mean_penalty_weight,
+        mesothelioma_recipe,
         synthetic_mesothelioma,
     )
     from _support import diagnostics_summary, require_success, style_axes
     from stratified_models import (
         ADMM,
-        L2,
-        AddIntercept,
-        Axis,
         BinaryLogisticSpec,
         FitFailure,
-        Graph,
-        Laplacian,
         NewtonSolver,
         Pipeline,
-        Standardize,
-        compose,
         fit,
     )
 
     return (
         ADMM,
         AUTHOR_CODE_URL,
-        AddIntercept,
-        Axis,
         BinaryLogisticSpec,
         DataIntegrityError,
         FitFailure,
-        Graph,
-        L2,
-        Laplacian,
         MESOTHELIOMA,
         NewtonSolver,
+        PaperModel,
         Path,
         Pipeline,
-        Standardize,
         StratifiedKFold,
         asdict,
         binary_metrics,
-        compose,
         diagnostics_summary,
         fit,
         json,
         load_mesothelioma,
-        mean_penalty_weight,
+        mesothelioma_recipe,
         np,
         pd,
         platform,
@@ -233,64 +221,22 @@ def _(mo):
 
 @app.cell
 def _(
-    AddIntercept,
-    Axis,
     BinaryLogisticSpec,
-    Graph,
-    L2,
-    Laplacian,
+    PaperModel,
     Pipeline,
-    Standardize,
     age_nodes,
-    compose,
     dataset,
     graph_scale,
-    mean_penalty_weight,
+    mesothelioma_recipe,
     penalize_intercept,
 ):
     def classification_recipe(
-        model_name: str, *, n_train: int, multiplier: float
+        model_name: PaperModel, *, n_train: int, multiplier: float
     ) -> Pipeline[BinaryLogisticSpec]:
-        _features = (*dataset.features, "intercept")
-        _local = {"Common": 0.004, "Separate": 12.9, "Stratified": 0.52}[model_name]
-        _penalties: list[L2 | Laplacian] = [
-            L2(
-                name="local_l2",
-                weight=mean_penalty_weight(
-                    _local * multiplier, n_train=n_train, loss_multiplier=1.0
-                ),
-                features=_features if penalize_intercept.value else dataset.features,
-            )
-        ]
-        _axes = ()
-        if model_name != "Common":
-            _sex = Axis(name="sex", nodes=("Male", "Female"))
-            _age = Axis(name="age", nodes=age_nodes)
-            _axes = (_sex, _age)
-            if model_name == "Stratified":
-                for _name, _axis, _weight in (
-                    ("sex_graph", _sex, 10.0),
-                    ("age_graph", _age, 500.0),
-                ):
-                    _penalties.append(
-                        Laplacian(
-                            name=_name,
-                            graph=Graph.path(axis=_axis),
-                            features=_features,
-                            weight=mean_penalty_weight(
-                                _weight * graph_scale.value * multiplier,
-                                n_train=n_train,
-                                loss_multiplier=1.0,
-                            ),
-                        )
-                    )
-        return Pipeline(
-            preprocessing=compose(
-                Standardize(columns=dataset.features), AddIntercept(name="intercept")
-            ),
-            model=BinaryLogisticSpec(
-                features=_features, axes=_axes, penalties=tuple(_penalties)
-            ),
+        return mesothelioma_recipe(
+            model_name, features=dataset.features, age_nodes=age_nodes,
+            n_train=n_train, multiplier=multiplier, graph_scale=graph_scale.value,
+            penalize_intercept=penalize_intercept.value,
         )
 
     return (classification_recipe,)
@@ -420,9 +366,14 @@ def _(
         }
     )
     classification_elapsed = time.perf_counter() - _started
-    assert "diagnosis method" not in dataset.features
-    assert "target" not in dataset.features
-    assert set(np.unique(_y)).issubset({0.0, 1.0})
+    review_checks = {
+        "outcome and diagnostic leakage excluded from features": not {"diagnosis method", "target"}.intersection(dataset.features),
+        "targets use binary coding": bool(np.isin(_y, (0, 1)).all()),
+        "successful folds have finite probability scores": bool(np.isfinite(classification_results.loc[classification_results["converged"], ["anll", "error"]].to_numpy()).all()),
+        "selected setting converged on every fold": int(_best["successful_folds"]) == len(folds),
+        "final refit converged": final_classification.diagnostics.converged,
+    }
+    assert all(review_checks.values()), review_checks
     return (
         chosen_solver,
         classification_diagnostics,
@@ -432,6 +383,7 @@ def _(
         fitted_classifier,
         folds,
         multipliers,
+        review_checks,
         selected_multiplier,
     )
 

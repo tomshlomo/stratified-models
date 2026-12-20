@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from stratified_models.data import source_from_data
-from stratified_models.errors import CoordinateError
+from stratified_models.errors import CoordinateError, ValidationError
 from stratified_models.fit import (
     FitFailure,
     FitSuccess,
@@ -233,3 +233,111 @@ def test_admm_session_reuses_dual_continuation_and_preserves_previous_outputs() 
     assert isinstance(second, FitSuccess)
     assert second.diagnostics.iterations <= 2
     assert np.array_equal(first.predictor.coefficients, previous)
+
+
+@pytest.mark.parametrize("scale", [1e-10, 1e-100, float.fromhex("0x1p-520")])
+def test_direct_fit_preserves_identifiable_small_scale_regressors(scale: float) -> None:
+    penalty = L2(name="off", weight=0.0, features=("x",))
+    pipeline = Pipeline(
+        preprocessing=compose(),
+        model=RegressionSpec(features=("x",), penalties=(penalty,)),
+    )
+    result = fit(pipeline, {"x": np.array([scale])}, np.ones(1), solver=DirectSolve())
+    assert isinstance(result, FitSuccess)
+    np.testing.assert_allclose(
+        result.predictor.predict({"x": np.array([scale])}), [1.0]
+    )
+    assert result.predictor.coefficients[0, 0] == pytest.approx(1 / scale)
+
+
+def test_underflowed_quadratic_operator_is_a_failure_not_a_false_optimum() -> None:
+    pipeline = Pipeline(preprocessing=compose(), model=RegressionSpec(features=("x",)))
+    result = fit(pipeline, {"x": np.array([1e-200])}, np.ones(1), solver=DirectSolve())
+    assert isinstance(result, FitFailure)
+    assert result.reason.code == "linear_limit"
+
+
+def test_cg_respects_relative_tolerance_for_small_targets() -> None:
+    pipeline = Pipeline(preprocessing=compose(), model=RegressionSpec(features=("x",)))
+    target = np.array([1e-16])
+    result = fit(
+        pipeline, {"x": np.ones(1)}, target, solver=ConjugateGradient(tol=1e-9)
+    )
+    assert isinstance(result, FitSuccess)
+    np.testing.assert_allclose(
+        result.predictor.predict({"x": np.ones(1)}), target, rtol=1e-9, atol=0
+    )
+
+
+def test_sufficient_statistics_report_the_residual_loss_despite_large_offset() -> None:
+    pipeline = Pipeline(preprocessing=compose(), model=RegressionSpec(features=("x",)))
+    columns = {"x": np.ones(3)}
+    target = np.array([1e10, 1e10, 1e10 + 0.3])
+    result = fit(pipeline, columns, target, solver=DirectSolve())
+    assert isinstance(result, FitSuccess)
+    residual_loss = np.mean((result.predictor.predict(columns) - target) ** 2) / 2
+    assert result.diagnostics.objective is not None
+    assert residual_loss > 0.001
+    assert result.diagnostics.objective.loss == pytest.approx(residual_loss)
+
+
+def test_large_primal_values_do_not_cancel_a_real_optimality_residual() -> None:
+    pipeline = Pipeline(preprocessing=compose(), model=RegressionSpec(features=("x",)))
+    problem = prepare(pipeline, {"x": np.array([1e-10])}, np.zeros(1))
+    initial = InitialGuess(
+        coefficients=np.array([[1e20]]),
+        model=pipeline.model,
+        transformers=problem.transformers,
+    )
+    result = SolveSession(
+        problem, solver=ADMM(max_iterations=1, rho=1e20, atol=1e-8, rtol=1e-30)
+    ).solve(initial=initial)
+    assert isinstance(result, FitFailure)
+    assert result.reason.code == "iteration_limit"
+    assert result.diagnostics.stationarity == pytest.approx(1.0)
+
+
+def test_logistic_tail_gradient_does_not_round_to_zero_before_requested_tolerance() -> (
+    None
+):
+    pipeline = Pipeline(
+        preprocessing=compose(), model=BinaryLogisticSpec(features=("x",))
+    )
+    problem = prepare(pipeline, {"x": np.ones(1)}, np.ones(1))
+    initial = InitialGuess(
+        coefficients=np.array([[40.0]]),
+        model=pipeline.model,
+        transformers=problem.transformers,
+    )
+    result = SolveSession(
+        problem, solver=NewtonSolver(max_iterations=1, atol=1e-19, rtol=1e-8)
+    ).solve(initial=initial)
+    assert isinstance(result, FitFailure)
+    assert result.diagnostics.stationarity > 1e-19
+
+
+@pytest.mark.parametrize("task", ["regression", "binary"])
+def test_incompatible_solver_is_rejected_before_opening_source(
+    task: Literal["regression", "binary"], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    columns, target = _data(task)
+    source = source_from_data(columns, target)
+
+    def unexpected_read(self: object) -> None:
+        raise AssertionError("invalid solver configuration must not consume a source")
+
+    monkeypatch.setattr(type(source), "batches", unexpected_read)
+    strategy = NewtonSolver() if task == "regression" else DirectSolve()
+    with pytest.raises(ValidationError, match="Newton|quadratic"):
+        fit_batches(_recipe(task, l1=0.1), source, solver=strategy)
+
+
+def test_weight_overrides_reject_complex_scalars_instead_of_dropping_imaginary_part() -> (
+    None
+):
+    columns, target = _data("regression")
+    session = SolveSession(
+        prepare(_recipe("regression"), columns, target), solver=DirectSolve()
+    )
+    with pytest.raises(ValidationError, match="complex"):
+        session.solve(weight_overrides={"ridge": np.complex128(0.1 + 0.2j)})

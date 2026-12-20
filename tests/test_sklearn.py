@@ -1,5 +1,6 @@
 """Sklearn adapters preserve clone semantics and independent fitted state."""
 
+import attrs
 import numpy as np
 import pytest
 
@@ -8,6 +9,7 @@ pytest.importorskip("sklearn")
 from sklearn.base import clone, is_classifier, is_regressor
 from sklearn.exceptions import NotFittedError
 from sklearn.model_selection import cross_val_score
+from sklearn.utils.validation import check_is_fitted
 
 from stratified_models.errors import DataValidationError, SchemaError
 from stratified_models.preprocessing import AddIntercept, compose
@@ -18,6 +20,82 @@ from stratified_models.sklearn import (
 )
 from stratified_models.solvers import NewtonSolver, QuadraticSolver
 from stratified_models.specs import L2, BinaryLogisticSpec, Pipeline, RegressionSpec
+
+
+@pytest.fixture(params=[False, True], ids=["regressor", "classifier"])
+def estimator(
+    request: pytest.FixtureRequest,
+) -> StratifiedRegressor | StratifiedBinaryClassifier:
+    penalties = (L2(name="ridge", weight=0.1, features=("x0",)),)
+    if request.param:
+        return StratifiedBinaryClassifier(
+            Pipeline(
+                preprocessing=compose(AddIntercept(name="intercept")),
+                model=BinaryLogisticSpec(
+                    features=("x0", "intercept"), penalties=penalties
+                ),
+            ),
+            solver=NewtonSolver(),
+        )
+    return StratifiedRegressor(
+        Pipeline(
+            preprocessing=compose(AddIntercept(name="intercept")),
+            model=RegressionSpec(features=("x0", "intercept"), penalties=penalties),
+        ),
+        solver=QuadraticSolver(),
+    )
+
+
+def test_failed_refit_leaves_no_fitted_metadata(
+    estimator: StratifiedRegressor | StratifiedBinaryClassifier,
+) -> None:
+    x = np.array([[-2.0], [-1.0], [1.0], [2.0]])
+    y = np.array([0, 1, 0, 1])
+    estimator.fit(x, y)
+    check_is_fitted(estimator)
+    with pytest.raises(SchemaError):
+        estimator.fit(x, y[:2])
+    with pytest.raises(NotFittedError):
+        check_is_fitted(estimator)
+
+
+def test_wrong_task_recipe_is_rejected_before_reading_data(
+    estimator: StratifiedRegressor | StratifiedBinaryClassifier,
+) -> None:
+    wrong_model = (
+        BinaryLogisticSpec(features=("x0", "intercept"))
+        if isinstance(estimator, StratifiedRegressor)
+        else RegressionSpec(features=("x0", "intercept"))
+    )
+    estimator.set_params(recipe=attrs.evolve(estimator.recipe, model=wrong_model))
+    with pytest.raises(SchemaError, match="recipe"):
+        estimator.fit(object(), object())
+    with pytest.raises(NotFittedError):
+        check_is_fitted(estimator)
+
+
+def test_named_training_preserves_positional_prediction_and_schema_checks(
+    estimator: StratifiedRegressor | StratifiedBinaryClassifier,
+) -> None:
+    pandas = pytest.importorskip("pandas")
+    model = attrs.evolve(
+        estimator.recipe.model,
+        features=("signal", "intercept"),
+        penalties=(L2(name="ridge", weight=0.1, features=("signal",)),),
+    )
+    estimator.set_params(recipe=attrs.evolve(estimator.recipe, model=model))
+    x = pandas.DataFrame({"signal": [-2.0, -1.0, 1.0, 2.0], "unused": [4.0] * 4})
+    estimator.fit(x, np.array([0, 1, 0, 1]))
+    np.testing.assert_allclose(estimator.predict(x.to_numpy()), estimator.predict(x))
+    if isinstance(estimator, StratifiedBinaryClassifier):
+        np.testing.assert_allclose(
+            estimator.predict_proba(x.to_numpy()), estimator.predict_proba(x)
+        )
+        np.testing.assert_allclose(
+            estimator.decision_function(x.to_numpy()), estimator.decision_function(x)
+        )
+    with pytest.raises(SchemaError, match="columns.*order"):
+        estimator.predict(x[["unused", "signal"]])
 
 
 def test_regressor_clone_is_independent_and_cross_validation_works() -> None:

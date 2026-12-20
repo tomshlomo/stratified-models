@@ -10,6 +10,9 @@ from typing import TYPE_CHECKING, Literal, Protocol
 import numpy as np
 from numpy.typing import NDArray
 
+from stratified_models.data import readonly_float_array
+from stratified_models.specs import real_float
+
 if TYPE_CHECKING:
     from stratified_models.data import NumericBatch
     from stratified_models.specs import L1, L2, Axis, Laplacian
@@ -18,17 +21,19 @@ FloatArray = NDArray[np.float64]
 
 
 def _owned_array(value: FloatArray) -> FloatArray:
-    array = np.array(value, dtype=np.float64, copy=True)
+    array = readonly_float_array(value)
     if not np.isfinite(array).all():
         msg = "Numerical state must contain only finite values."
         raise ValueError(msg)
-    return np.frombuffer(array.tobytes(), dtype=np.float64).reshape(array.shape)
+    return array
 
 
-def _positive(value: float, name: str) -> None:
-    if not isfinite(value) or value <= 0:
+def _positive(value: float, name: str) -> float:
+    parsed = real_float(value)
+    if not isfinite(parsed) or parsed <= 0:
         msg = f"{name} must be finite and positive."
         raise ValueError(msg)
+    return parsed
 
 
 def _count(value: int, name: str) -> None:
@@ -54,12 +59,13 @@ class QuadraticStatistics:
         if xty.shape != xtx.shape[:2]:
             msg = "xty must have shape (nodes, features), matching xtx."
             raise ValueError(msg)
-        if not isfinite(self.yty) or self.yty < 0:
+        yty = real_float(self.yty)
+        if not isfinite(yty) or yty < 0:
             msg = "yty must be finite and nonnegative."
             raise ValueError(msg)
         object.__setattr__(self, "xtx", xtx)
         object.__setattr__(self, "xty", xty)
-        object.__setattr__(self, "yty", float(self.yty))
+        object.__setattr__(self, "yty", yty)
 
 
 class NumericalProblem(Protocol):
@@ -114,7 +120,7 @@ class ADMM:
         for name in ("max_iterations", "inner_max_iterations", "inner_cg_iterations"):
             _count(getattr(self, name), name)
         for name in ("atol", "rtol", "rho"):
-            _positive(getattr(self, name), name)
+            object.__setattr__(self, name, _positive(getattr(self, name), name))
         if (
             isinstance(self.adaptive_iterations, bool)
             or not isinstance(self.adaptive_iterations, int)
@@ -141,7 +147,7 @@ class ConjugateGradient:
     max_passes: int | None = None
 
     def __post_init__(self) -> None:
-        _positive(self.tol, "tol")
+        object.__setattr__(self, "tol", _positive(self.tol, "tol"))
         _count(self.max_iterations, "max_iterations")
         if self.max_passes is not None:
             _count(self.max_passes, "max_passes")
@@ -150,6 +156,11 @@ class ConjugateGradient:
 @dataclass(frozen=True, kw_only=True)
 class QuadraticSolver:
     linear_solver: DirectSolve | ConjugateGradient = field(default_factory=DirectSolve)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.linear_solver, (DirectSolve, ConjugateGradient)):
+            msg = "A quadratic solver requires DirectSolve or ConjugateGradient."
+            raise ValueError(msg)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -163,8 +174,8 @@ class Newton:
     def __post_init__(self) -> None:
         _count(self.max_iterations, "max_iterations")
         _count(self.cg_max_iterations, "cg_max_iterations")
-        _positive(self.atol, "atol")
-        _positive(self.rtol, "rtol")
+        object.__setattr__(self, "atol", _positive(self.atol, "atol"))
+        object.__setattr__(self, "rtol", _positive(self.rtol, "rtol"))
         if self.max_passes is not None:
             _count(self.max_passes, "max_passes")
 
@@ -279,6 +290,13 @@ class ADMMContinuation:
     def __post_init__(self) -> None:
         for name in ("x", "u", "z", "rho"):
             object.__setattr__(self, name, _owned_array(getattr(self, name)))
+        if (
+            self.x.ndim != 3
+            or self.x.shape[0] != 3
+            or any(size <= 0 for size in self.x.shape[1:])
+        ):
+            msg = "ADMM state requires shape (3 blocks, nodes, features) with nonempty coefficient axes."
+            raise ValueError(msg)
         if self.x.shape != self.u.shape or self.x.shape[1:] != self.z.shape:
             msg = "ADMM primal and dual state shapes do not match."
             raise ValueError(msg)

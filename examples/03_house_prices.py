@@ -49,59 +49,43 @@ def _():
         HOUSE_LONGITUDE,
         KING_COUNTY,
         DataIntegrityError,
-        inclusive_bin_width,
+        PaperModel,
+        house_price_recipe,
         load_house_prices,
-        mean_penalty_weight,
         regression_metrics,
         synthetic_house_prices,
     )
     from _support import diagnostics_summary, require_success, style_axes
     from stratified_models import (
         ADMM,
-        L2,
-        AddIntercept,
         AutoSolver,
-        Axis,
         FitFailure,
-        FixedWidthBins,
-        Graph,
-        Laplacian,
         Pipeline,
         RegressionSpec,
-        Standardize,
-        compose,
         fit,
     )
 
     return (
         ADMM,
         AUTHOR_CODE_URL,
-        AddIntercept,
         AutoSolver,
-        Axis,
         DataIntegrityError,
         FitFailure,
-        FixedWidthBins,
-        Graph,
         HOUSE_LATITUDE,
         HOUSE_LONGITUDE,
         KING_COUNTY,
         KFold,
-        L2,
-        Laplacian,
+        PaperModel,
         Path,
         Pipeline,
         RandomForestRegressor,
         RegressionSpec,
-        Standardize,
         asdict,
-        compose,
         diagnostics_summary,
         fit,
-        inclusive_bin_width,
+        house_price_recipe,
         json,
         load_house_prices,
-        mean_penalty_weight,
         np,
         pd,
         platform,
@@ -246,83 +230,20 @@ def _(mo):
 
 @app.cell
 def _(
-    AddIntercept,
-    Axis,
-    FixedWidthBins,
-    Graph,
-    HOUSE_LATITUDE,
-    HOUSE_LONGITUDE,
-    L2,
-    Laplacian,
+    PaperModel,
     Pipeline,
     RegressionSpec,
-    Standardize,
-    compose,
     dataset,
     graph_scale,
     grid_size,
-    inclusive_bin_width,
-    mean_penalty_weight,
-    np,
+    house_price_recipe,
 ):
     def housing_recipe(
-        model_name: str, *, n_train: int, multiplier: float
+        model_name: PaperModel, *, n_train: int, multiplier: float
     ) -> Pipeline[RegressionSpec]:
-        _features = (*dataset.features, "intercept")
-        _penalties: list[L2 | Laplacian] = [
-            L2(
-                name="local_l2",
-                features=dataset.features,
-                weight=mean_penalty_weight(
-                    0.001 * multiplier, n_train=n_train, loss_multiplier=0.5
-                ),
-            )
-        ]
-        _axes = ()
-        _steps = []
-        if model_name != "Common":
-            _latitude = Axis(name="latitude_bin", nodes=tuple(range(grid_size)))
-            _longitude = Axis(name="longitude_bin", nodes=tuple(range(grid_size)))
-            _axes = (_latitude, _longitude)
-            for _column, _output, _domain in (
-                ("lat", "latitude_bin", HOUSE_LATITUDE),
-                ("long", "longitude_bin", HOUSE_LONGITUDE),
-            ):
-                _width = inclusive_bin_width(_domain, n_bins=grid_size)
-                _steps.append(
-                    FixedWidthBins(
-                        column=_column,
-                        output=_output,
-                        origin=_domain[0],
-                        width=_width,
-                        n_bins=grid_size,
-                    )
-                )
-            if model_name == "Stratified":
-                for _name, _axis in (
-                    ("latitude_graph", _latitude),
-                    ("longitude_graph", _longitude),
-                ):
-                    _penalties.append(
-                        Laplacian(
-                            name=_name,
-                            graph=Graph.path(axis=_axis),
-                            features=_features,
-                            weight=mean_penalty_weight(
-                                18.5 * graph_scale.value * multiplier,
-                                n_train=n_train,
-                                loss_multiplier=0.5,
-                            ),
-                        )
-                    )
-        _steps.extend(
-            (Standardize(columns=dataset.features), AddIntercept(name="intercept"))
-        )
-        return Pipeline(
-            preprocessing=compose(*_steps),
-            model=RegressionSpec(
-                features=_features, axes=_axes, penalties=tuple(_penalties)
-            ),
+        return house_price_recipe(
+            model_name, features=dataset.features, grid_size=grid_size,
+            n_train=n_train, multiplier=multiplier, graph_scale=graph_scale.value,
         )
 
     return (housing_recipe,)
@@ -452,9 +373,14 @@ def _(
     )
     fitted_regressor = require_success(final_housing)
     housing_elapsed = time.perf_counter() - _started
-    assert "price" not in dataset.features
-    assert "target" not in dataset.features
-    assert np.isfinite(_y).all()
+    review_checks = {
+        "sale price and target excluded from features": not {"price", "target"}.intersection(dataset.features),
+        "log-price targets are finite": bool(np.isfinite(_y).all()),
+        "successful folds have finite regression scores": bool(np.isfinite(housing_results.loc[housing_results["converged"], ["rmse", "r2"]].to_numpy()).all()),
+        "selected setting converged on every fold": bool((_complete["successful_folds"] == len(folds)).all()),
+        "final refit converged": final_housing.diagnostics.converged,
+    }
+    assert all(review_checks.values()), review_checks
     return (
         chosen_solver,
         final_housing,
@@ -465,6 +391,7 @@ def _(
         housing_results,
         housing_summary,
         multipliers,
+        review_checks,
         selected_multiplier,
     )
 
@@ -558,6 +485,7 @@ def _(
             xlabel="Longitude",
             ylabel="Latitude",
         )
+        _ax.locator_params(axis="x", nbins=3)
         housing_figure.colorbar(_image, ax=_ax, shrink=0.8)
     housing_figure
     return (housing_figure,)

@@ -3,6 +3,7 @@ import subprocess
 import sys
 from collections.abc import Generator
 
+import attrs
 import numpy as np
 import pytest
 
@@ -17,6 +18,7 @@ from stratified_models.fit import FitSuccess, fit_batches
 from stratified_models.prepared import PreparationOptions
 from stratified_models.preprocessing import AddIntercept, Standardize, TransformChain
 from stratified_models.solvers import ADMM, AutoSolver, DirectSolve, SolverCache
+from stratified_models.solvers.types import FailureReason
 from stratified_models.specs import (
     L2,
     BinaryLogisticSpec,
@@ -28,6 +30,10 @@ from stratified_models.tuning import (
     R2,
     BinaryLogLoss,
     Choice,
+    CompleteFoldReport,
+    CompleteTrialReport,
+    FailedFoldReport,
+    FailedTrialReport,
     Fold,
     LogUniform,
     Maximize,
@@ -106,6 +112,35 @@ def test_binary_log_loss_handles_extreme_probabilities_and_validates_inputs() ->
         metric.update(metric.initial(), np.array([1.0]), np.array([1.1]))
 
 
+@pytest.mark.parametrize("metric", [SquaredError(), R2(), BinaryLogLoss()])
+@pytest.mark.parametrize("complex_targets", [False, True])
+def test_metrics_reject_complex_values_instead_of_discarding_imaginary_parts(
+    metric: SquaredError | R2 | BinaryLogLoss,
+    complex_targets: bool,
+) -> None:
+    targets = np.array([0.0, 1.0])
+    predictions = np.array([0.2, 0.8])
+    if complex_targets:
+        targets = targets + 1j
+    else:
+        predictions = predictions + 1j
+    with pytest.raises(DataValidationError, match="real"):
+        metric.update(metric.initial(), targets, predictions)
+
+
+def test_log_loss_validates_both_columns_and_representable_clipping_bound() -> None:
+    metric = BinaryLogLoss()
+    with pytest.raises(DataValidationError, match="probabilities"):
+        metric.update(metric.initial(), np.array([1.0]), np.array([[-1e-14, 1.0]]))
+    with pytest.raises(ValidationError, match="representable"):
+        BinaryLogLoss(eps=1e-300)
+    near_limit = BinaryLogLoss(eps=float(np.finfo(float).eps))
+    state = near_limit.update(
+        near_limit.initial(), np.array([1.0, 0.0]), np.array([0.0, 1.0])
+    )
+    assert np.isfinite(near_limit.finalize(state))
+
+
 def test_search_configuration_is_owned_and_duplicate_or_invalid_ranges_fail() -> None:
     choices = [0.0, 0.1]
     ranges = {"ridge": Choice(values=choices)}
@@ -127,6 +162,91 @@ def test_search_configuration_is_owned_and_duplicate_or_invalid_ranges_fail() ->
             Uniform(low=low, high=high)
     with pytest.raises(ValidationError):
         LogUniform(low=0, high=1)
+
+
+@pytest.mark.parametrize("distribution", [Uniform, LogUniform])
+@pytest.mark.parametrize("value", [np.complex128(0.4 + 1j), np.complex128(0.4)])
+def test_ranges_reject_complex_bounds_without_silent_conversion(
+    distribution: type[Uniform] | type[LogUniform],
+    value: np.complex128,
+) -> None:
+    with pytest.raises(ValidationError, match="complex"):
+        distribution(low=value, high=1.0)
+    with pytest.raises(ValidationError, match="complex"):
+        distribution(low=0.1, high=value)
+
+
+@pytest.mark.parametrize("value", [np.complex128(0.4 + 1j), np.complex128(0.4)])
+def test_choices_reject_complex_values_without_silent_conversion(
+    value: np.complex128,
+) -> None:
+    with pytest.raises(ValidationError, match="complex"):
+        Choice(values=(value,))
+
+
+@pytest.fixture
+def completed_fold() -> CompleteFoldReport:
+    return CompleteFoldReport(
+        fold=0,
+        score=0.25,
+        iterations=2,
+        termination="converged",
+        stationarity=1e-9,
+        source_passes=1,
+    )
+
+
+@pytest.fixture
+def failed_fold() -> FailedFoldReport:
+    return FailedFoldReport(
+        fold=1,
+        failure=FailureReason(code="iteration_limit", message="Budget exhausted"),
+        iterations=1,
+        termination="iteration_limit",
+        stationarity=0.5,
+        source_passes=1,
+    )
+
+
+@pytest.mark.parametrize("score", [None, float("nan"), np.complex128(0.2 + 1j)])
+def test_completed_reports_require_finite_real_scores(
+    completed_fold: CompleteFoldReport,
+    score: object,
+) -> None:
+    with pytest.raises(ValidationError):
+        attrs.evolve(completed_fold, score=score)
+    with pytest.raises(ValidationError):
+        CompleteTrialReport(number=0, weights={}, score=score, folds=(completed_fold,))
+
+
+def test_trial_variants_enforce_fold_outcomes_and_preserve_inspection_properties(
+    completed_fold: CompleteFoldReport,
+    failed_fold: FailedFoldReport,
+) -> None:
+    completed = CompleteTrialReport(
+        number=0, weights={}, score=0.25, folds=(completed_fold,)
+    )
+    failed = FailedTrialReport(
+        number=1,
+        weights={},
+        completed_folds=(completed_fold,),
+        failed_fold=failed_fold,
+    )
+    assert completed.status == "complete" and completed.folds[0].failure is None
+    assert failed.status == "failed" and failed.score is None
+    assert failed.folds == (completed_fold, failed_fold)
+    assert failed.folds[-1].failure == failed_fold.failure
+    with pytest.raises(ValidationError, match="successful"):
+        CompleteTrialReport(number=0, weights={}, score=0.25, folds=(failed_fold,))
+    with pytest.raises(ValidationError, match="successful"):
+        FailedTrialReport(
+            number=1,
+            weights={},
+            completed_folds=(failed_fold,),
+            failed_fold=failed_fold,
+        )
+    with pytest.raises(ValidationError, match="at least one"):
+        CompleteTrialReport(number=0, weights={}, score=0.25, folds=())
 
 
 def test_unknown_search_names_are_rejected_before_preparation(

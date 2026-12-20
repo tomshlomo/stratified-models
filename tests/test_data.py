@@ -18,6 +18,7 @@ from stratified_models.data import (
     source_from_data,
 )
 from stratified_models.errors import DataValidationError, ReplayError, SchemaError
+from stratified_models.specs import Axis
 
 
 def test_batches_own_readonly_input_data_and_column_mapping() -> None:
@@ -46,6 +47,48 @@ def test_heterogeneous_immutable_object_columns_preserve_label_types() -> None:
     assert batch.columns["group"].tolist() == [1, "1"]
     with pytest.raises(DataValidationError, match="immutable scalar"):
         FeatureBatch(columns={"bad": np.array([{}], dtype=object)}, row_ids=[0])
+
+
+@pytest.mark.parametrize("direct_batch", [True, False])
+def test_mixed_label_sequences_preserve_distinct_axis_nodes(
+    direct_batch: bool,
+) -> None:
+    columns = {"group": [1, "1"]}
+    if direct_batch:
+        batch = FeatureBatch(columns=columns, row_ids=[0, 1])
+    else:
+        batch = next(source_from_data(columns, [1.0, 2.0]).batches()).features()
+    axis = Axis(name="group", nodes=(1, "1"))
+    assert axis.encode(batch.columns["group"]).tolist() == [0, 1]
+
+
+def test_supplied_array_dtype_remains_authoritative_for_label_columns() -> None:
+    labels = np.array([1, "1"], dtype=str)
+    batch = FeatureBatch(columns={"group": labels}, row_ids=[0, 1])
+    assert batch.columns["group"].dtype == labels.dtype
+    assert batch.columns["group"].tolist() == ["1", "1"]
+
+
+@pytest.mark.parametrize("payload", [{"group": 1}, [1, 2], 1])
+def test_batches_reject_mutable_structured_scalars_in_object_arrays(
+    payload: object,
+) -> None:
+    record = np.zeros((), dtype=[("metadata", object)])[()]
+    record["metadata"] = payload
+    values = np.empty(1, dtype=object)
+    values[0] = record
+    with pytest.raises(DataValidationError, match="immutable scalar"):
+        FeatureBatch(columns={"group": values}, row_ids=[0])
+
+
+@pytest.mark.parametrize("direct_batch", [True, False])
+def test_ragged_columns_raise_contextual_schema_errors(direct_batch: bool) -> None:
+    columns = {"ragged": [[1], [2, 3]]}
+    with pytest.raises(SchemaError, match="Column 'ragged'.*one-dimensional"):
+        if direct_batch:
+            FeatureBatch(columns=columns, row_ids=[0, 1])
+        else:
+            source_from_data(columns, [0.0, 1.0])
 
 
 @pytest.mark.parametrize(

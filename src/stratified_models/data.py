@@ -67,6 +67,10 @@ def _has_complex(value: ArrayLike) -> bool:
 
 
 def _is_immutable_scalar(value: object) -> bool:
+    # Structured NumPy scalars expose mutable fields, even inside an object
+    # array whose outer buffer is read-only.
+    if isinstance(value, np.void):
+        return False
     if value is None or isinstance(
         value,
         (str, bytes, int, float, bool, complex, np.generic, date, datetime, timedelta),
@@ -75,17 +79,34 @@ def _is_immutable_scalar(value: object) -> bool:
     return isinstance(value, tuple) and all(_is_immutable_scalar(v) for v in value)
 
 
+def _column_array(name: str, value: object) -> Array:
+    try:
+        array = np.asarray(value)
+        if not isinstance(value, np.ndarray) and array.dtype.kind in {"U", "S"}:
+            # NumPy can turn distinct labels such as 1 and "1" into the same
+            # string. Preserve mixed scalar kinds before that inference loses
+            # information, while respecting an explicitly supplied array dtype.
+            original = np.asarray(value, dtype=object)
+            text_type = str if array.dtype.kind == "U" else bytes
+            if any(not isinstance(item, text_type) for item in original.flat):
+                array = original
+    except (TypeError, ValueError) as error:
+        msg = f"Column {name!r} must be a one-dimensional array of scalar values."
+        raise SchemaError(msg) from error
+    if array.ndim != 1:
+        msg = f"Column {name!r} must be one-dimensional; got {array.shape}."
+        raise SchemaError(msg)
+    return array
+
+
 def _columns(value: Mapping[str, ArrayLike]) -> Mapping[str, Array]:
     result: dict[str, Array] = {}
     for name, column in value.items():
         _validate_name(name)
-        array = readonly_array(column)
+        array = readonly_array(_column_array(name, column))
         if _has_complex(array):
             msg = f"Column {name!r} contains complex values; real values are required."
             raise DataValidationError(msg)
-        if array.ndim != 1:
-            msg = f"Column {name!r} must be one-dimensional; got {array.shape}."
-            raise SchemaError(msg)
         result[name] = array
     return MappingProxyType(result)
 
@@ -371,11 +392,7 @@ def _frame_columns(
         mapped: dict[str, Array] = {}
         for name, value in x.items():
             assert isinstance(name, str)
-            array = np.asarray(value)
-            if array.ndim != 1:
-                msg = f"Column {name!r} must be one-dimensional; got {array.shape}."
-                raise SchemaError(msg)
-            mapped[name] = array
+            mapped[name] = _column_array(name, value)
         count = len(next(iter(mapped.values()))) if mapped else None
         return mapped, None, count
     try:

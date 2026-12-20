@@ -11,7 +11,7 @@ import json
 import math
 from collections.abc import Iterable, Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol, assert_never
 
 import attrs
 import numpy as np
@@ -28,7 +28,13 @@ from stratified_models.errors import (
 from stratified_models.prepared import PreparationOptions, prepare_batches
 from stratified_models.solvers import Solver, SolverCache
 from stratified_models.solvers.types import FailureReason
-from stratified_models.specs import ModelSpec, Pipeline, WeightRef, validate_name
+from stratified_models.specs import (
+    ModelSpec,
+    Pipeline,
+    WeightRef,
+    real_float,
+    validate_name,
+)
 
 if TYPE_CHECKING:
     import optuna
@@ -54,8 +60,8 @@ def _range(low: float, high: float, *, logarithmic: bool) -> None:
 
 @attrs.frozen(kw_only=True)
 class LogUniform:
-    low: float = attrs.field(converter=float)
-    high: float = attrs.field(converter=float)
+    low: float = attrs.field(converter=real_float)
+    high: float = attrs.field(converter=real_float)
 
     def __attrs_post_init__(self) -> None:
         _range(self.low, self.high, logarithmic=True)
@@ -63,15 +69,15 @@ class LogUniform:
 
 @attrs.frozen(kw_only=True)
 class Uniform:
-    low: float = attrs.field(converter=float)
-    high: float = attrs.field(converter=float)
+    low: float = attrs.field(converter=real_float)
+    high: float = attrs.field(converter=real_float)
 
     def __attrs_post_init__(self) -> None:
         _range(self.low, self.high, logarithmic=False)
 
 
 def _choices(values: Iterable[float]) -> tuple[float, ...]:
-    return tuple(float(value) for value in values)
+    return tuple(real_float(value) for value in values)
 
 
 @attrs.frozen(kw_only=True)
@@ -142,6 +148,9 @@ class _ErrorState:
 def _metric_arrays(
     targets: FloatArray, predictions: FloatArray
 ) -> tuple[FloatArray, FloatArray]:
+    if np.iscomplexobj(targets) or np.iscomplexobj(predictions):
+        message = "streaming metrics require real targets and predictions"
+        raise DataValidationError(message)
     targets = np.asarray(targets, dtype=np.float64)
     predictions = np.asarray(predictions, dtype=np.float64)
     if targets.ndim != 1 or predictions.shape != targets.shape:
@@ -191,6 +200,9 @@ class BinaryLogLoss:
         if not math.isfinite(self.eps) or not 0 < self.eps < 0.5:
             message = "log-loss eps must be finite and between zero and one half"
             raise ValidationError(message)
+        if 1.0 - self.eps == 1.0:
+            message = "log-loss eps must produce a representable upper bound below one"
+            raise ValidationError(message)
 
     @property
     def prediction_kind(self) -> Literal["probability"]:
@@ -202,7 +214,13 @@ class BinaryLogLoss:
     def update(
         self, state: _ErrorState, targets: FloatArray, predictions: FloatArray
     ) -> _ErrorState:
+        if np.iscomplexobj(predictions):
+            message = "binary log loss requires real probabilities"
+            raise DataValidationError(message)
         predictions = np.asarray(predictions, dtype=np.float64)
+        if np.any(predictions < 0) or np.any(predictions > 1):
+            message = "binary log loss requires probabilities in [0, 1]"
+            raise DataValidationError(message)
         if predictions.ndim == 2 and predictions.shape[1] == 2:
             if not np.allclose(predictions.sum(axis=1), 1.0, atol=1e-12, rtol=1e-12):
                 message = "binary probability rows must sum to one"
@@ -211,9 +229,6 @@ class BinaryLogLoss:
         targets, predictions = _metric_arrays(targets, predictions)
         if not np.all((targets == 0) | (targets == 1)):
             message = "binary log loss requires zero/one targets"
-            raise DataValidationError(message)
-        if np.any(predictions < 0) or np.any(predictions > 1):
-            message = "binary log loss requires probabilities in [0, 1]"
             raise DataValidationError(message)
         probabilities = np.clip(predictions, self.eps, 1.0 - self.eps)
         loss = -np.where(targets == 1, np.log(probabilities), np.log1p(-probabilities))
@@ -315,31 +330,106 @@ def _weights(values: Mapping[str, float]) -> Mapping[str, float]:
     return MappingProxyType(dict(values))
 
 
+def _finite_score(value: float) -> float:
+    score = real_float(value)
+    if not math.isfinite(score):
+        message = "report scores must be finite"
+        raise ValidationError(message)
+    return score
+
+
 @attrs.frozen(kw_only=True)
-class FoldReport:
+class CompleteFoldReport:
     fold: int
-    score: float | None
+    score: float = attrs.field(converter=_finite_score)
     iterations: int
     termination: str
     stationarity: float
     source_passes: int
-    failure: FailureReason | None = None
+
+    @property
+    def failure(self) -> None:
+        return None
 
 
 @attrs.frozen(kw_only=True)
-class TrialReport:
+class FailedFoldReport:
+    fold: int
+    failure: FailureReason = attrs.field(
+        validator=attrs.validators.instance_of(FailureReason)
+    )
+    iterations: int
+    termination: str
+    stationarity: float
+    source_passes: int
+
+    @property
+    def score(self) -> None:
+        return None
+
+
+type FoldReport = CompleteFoldReport | FailedFoldReport
+
+
+def _complete_folds(
+    values: Iterable[CompleteFoldReport],
+) -> tuple[CompleteFoldReport, ...]:
+    reports = _tuple(values)
+    if any(not isinstance(report, CompleteFoldReport) for report in reports):
+        message = "completed folds must contain only successful fold reports"
+        raise ValidationError(message)
+    return reports
+
+
+@attrs.frozen(kw_only=True)
+class CompleteTrialReport:
     number: int
     weights: Mapping[str, float] = attrs.field(converter=_weights)
-    status: Literal["complete", "failed"]
-    score: float | None
-    folds: tuple[FoldReport, ...] = attrs.field(converter=_tuple)
+    score: float = attrs.field(converter=_finite_score)
+    folds: tuple[CompleteFoldReport, ...] = attrs.field(converter=_complete_folds)
+
+    def __attrs_post_init__(self) -> None:
+        if not self.folds:
+            message = "completed trials require at least one successful fold"
+            raise ValidationError(message)
+
+    @property
+    def status(self) -> Literal["complete"]:
+        return "complete"
+
+
+@attrs.frozen(kw_only=True)
+class FailedTrialReport:
+    number: int
+    weights: Mapping[str, float] = attrs.field(converter=_weights)
+    completed_folds: tuple[CompleteFoldReport, ...] = attrs.field(
+        converter=_complete_folds
+    )
+    failed_fold: FailedFoldReport = attrs.field(
+        validator=attrs.validators.instance_of(FailedFoldReport)
+    )
+
+    @property
+    def status(self) -> Literal["failed"]:
+        return "failed"
+
+    @property
+    def score(self) -> None:
+        return None
+
+    @property
+    def folds(self) -> tuple[FoldReport, ...]:
+        return (*self.completed_folds, self.failed_fold)
+
+
+type TrialReport = CompleteTrialReport | FailedTrialReport
 
 
 @attrs.frozen(kw_only=True)
 class TuningSuccess[M: ModelSpec]:
     best_recipe: Pipeline[M]
     weights: Mapping[str, float] = attrs.field(converter=_weights)
-    best_score: float
+    best_score: float = attrs.field(converter=_finite_score)
     trials: tuple[TrialReport, ...] = attrs.field(converter=_tuple)
 
     @property
@@ -489,13 +579,15 @@ def _suggest(trial: optuna.Trial, space: WeightSpace) -> dict[str, float]:
     for name, distribution in space.ranges.items():
         if isinstance(distribution, Choice):
             weights[name] = float(trial.suggest_categorical(name, distribution.values))
-        else:
+        elif isinstance(distribution, (Uniform, LogUniform)):
             weights[name] = trial.suggest_float(
                 name,
                 distribution.low,
                 distribution.high,
                 log=isinstance(distribution, LogUniform),
             )
+        else:
+            assert_never(distribution)
     return weights
 
 
@@ -585,35 +677,30 @@ def tune[M: ModelSpec, S](
         overrides = _suggest(trial, search)
         weights = {**base_weights, **overrides}
         combined = metric.metric.initial()
-        fold_reports: list[FoldReport] = []
+        fold_reports: list[CompleteFoldReport] = []
         for index, fold in enumerate(prepared):
             result = fold.session.solve(weight_overrides=overrides)
             diagnostics = result.diagnostics
             if isinstance(result, FitFailure):
-                fold_reports.append(
-                    FoldReport(
-                        fold=index,
-                        score=None,
-                        iterations=diagnostics.iterations,
-                        termination=diagnostics.termination,
-                        stationarity=diagnostics.stationarity,
-                        source_passes=diagnostics.source_passes,
-                        failure=result.reason,
-                    )
-                )
                 reports.append(
-                    TrialReport(
+                    FailedTrialReport(
                         number=trial.number,
                         weights=weights,
-                        status="failed",
-                        score=None,
-                        folds=tuple(fold_reports),
+                        completed_folds=tuple(fold_reports),
+                        failed_fold=FailedFoldReport(
+                            fold=index,
+                            iterations=diagnostics.iterations,
+                            termination=diagnostics.termination,
+                            stationarity=diagnostics.stationarity,
+                            source_passes=diagnostics.source_passes,
+                            failure=result.reason,
+                        ),
                     )
                 )
                 raise _TrialFailed(result.reason.message)
             score, combined = fold.evaluate(result.predictor, metric.metric, combined)
             fold_reports.append(
-                FoldReport(
+                CompleteFoldReport(
                     fold=index,
                     score=score,
                     iterations=diagnostics.iterations,
@@ -627,10 +714,9 @@ def tune[M: ModelSpec, S](
             message = "validation metrics must return finite scores"
             raise DataValidationError(message)
         reports.append(
-            TrialReport(
+            CompleteTrialReport(
                 number=trial.number,
                 weights=weights,
-                status="complete",
                 score=score,
                 folds=tuple(fold_reports),
             )
@@ -649,7 +735,9 @@ def tune[M: ModelSpec, S](
         n_jobs=1,
         show_progress_bar=False,
     )
-    complete = tuple(report for report in reports if report.status == "complete")
+    complete = tuple(
+        report for report in reports if isinstance(report, CompleteTrialReport)
+    )
     if not complete:
         return TuningFailure(
             reason=FailureReason(
@@ -659,21 +747,10 @@ def tune[M: ModelSpec, S](
             trials=tuple(reports),
         )
     best = (
-        min(
-            complete,
-            key=lambda report: float(report.score)
-            if report.score is not None
-            else math.inf,
-        )
+        min(complete, key=lambda report: report.score)
         if isinstance(metric, Minimize)
-        else max(
-            complete,
-            key=lambda report: float(report.score)
-            if report.score is not None
-            else -math.inf,
-        )
+        else max(complete, key=lambda report: report.score)
     )
-    assert best.score is not None
     return TuningSuccess(
         best_recipe=_with_weights(recipe, best.weights),
         weights=best.weights,

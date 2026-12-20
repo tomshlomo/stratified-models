@@ -1,3 +1,5 @@
+from collections.abc import Callable
+
 import attrs
 import numpy as np
 import pytest
@@ -96,3 +98,50 @@ def test_pipeline_weight_reference_is_checked_and_model_inputs_are_snapshots() -
         pipeline.weight("typo")
     with pytest.raises(ValidationError, match="unique"):
         RegressionSpec(features=("x", "x"))
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda axis: L1(name="local", weight=np.complex128(1 + 2j), features=("x",)),
+        lambda axis: L2(name="local", weight=np.complex128(1 + 2j), features=("x",)),
+        lambda axis: Laplacian(
+            name="smooth",
+            weight=np.complex128(1 + 2j),
+            features=("x",),
+            graph=Graph.path(axis=axis),
+        ),
+        lambda axis: Graph.path(axis=axis, weight=np.complex128(1 + 2j)),
+        lambda axis: Graph(axis=axis, edges=((0, 1, np.complex128(1 + 2j)),)),
+    ],
+    ids=("l1", "l2", "laplacian", "path", "edges"),
+)
+def test_complex_weights_are_rejected_without_discarding_the_imaginary_part(
+    build: Callable[[Axis], object],
+) -> None:
+    axis = Axis(name="region", nodes=(0, 1))
+    with pytest.raises(ValidationError, match="real scalar"):
+        build(axis)
+
+
+@pytest.mark.parametrize("weight", [np.array(1 + 2j, dtype=object), np.array([1.0])])
+def test_weight_parsing_rejects_disguised_complex_and_nonscalar_arrays(
+    weight: np.ndarray,
+) -> None:
+    with pytest.raises(ValidationError, match="real scalar"):
+        L2(name="ridge", weight=weight, features=("x",))
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: RegressionSpec(features="age"),
+        lambda: Axis(name="region", nodes="abc"),
+        lambda: L2(name="local", weight=1, features="age"),
+    ],
+)
+def test_single_strings_are_not_silently_split_into_domain_names(
+    build: Callable[[], object],
+) -> None:
+    with pytest.raises(ValidationError, match="collection"):
+        build()

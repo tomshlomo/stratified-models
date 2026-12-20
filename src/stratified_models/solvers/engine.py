@@ -6,7 +6,7 @@ import math
 import time
 from collections.abc import Callable, Hashable, Iterator, Mapping
 from dataclasses import replace
-from typing import Literal, cast
+from typing import Literal, assert_never, cast
 
 import jax
 import jax.numpy as jnp
@@ -15,9 +15,9 @@ from numpy.typing import NDArray
 from scipy import linalg
 from scipy.sparse.linalg import LinearOperator, cg
 
-from stratified_models.data import NumericBatch
+from stratified_models.data import NumericBatch, readonly_float_array
 from stratified_models.errors import OptionalDependencyError, ValidationError
-from stratified_models.specs import L1, L2, Laplacian
+from stratified_models.specs import L1, L2, Laplacian, real_float
 
 from .cache import SolverCache
 from .types import (
@@ -66,7 +66,7 @@ def _logistic_batch(
     prediction = jnp.sum(theta[nodes] * x, axis=1)
     signed = (2 * y - 1) * prediction
     value = jnp.sum(jnp.logaddexp(0.0, -signed) * mask)
-    residual = (jax.nn.sigmoid(prediction) - y) * mask
+    residual = -(2 * y - 1) * jax.nn.sigmoid(-signed) * mask
     gradient = jnp.zeros_like(theta).at[nodes].add(residual[:, None] * x)
     return value, gradient
 
@@ -95,9 +95,10 @@ def _logistic_hvp(
     mask: jax.Array,
 ) -> jax.Array:
     del y
-    probability = jax.nn.sigmoid(jnp.sum(theta[nodes] * x, axis=1))
+    prediction = jnp.sum(theta[nodes] * x, axis=1)
+    curvature = jax.nn.sigmoid(prediction) * jax.nn.sigmoid(-prediction)
     product = jnp.sum(vector[nodes] * x, axis=1)
-    product = product * probability * (1 - probability) * mask
+    product = product * curvature * mask
     return jnp.zeros_like(vector).at[nodes].add(product[:, None] * x)
 
 
@@ -166,9 +167,29 @@ class _Evaluation:
             value = (
                 np.sum(theta * product) / 2 - np.sum(stats.xty * theta) + stats.yty / 2
             )
-            return float(value / self.problem.n_samples), (
-                product - stats.xty
-            ) / self.problem.n_samples
+            scale = (
+                np.abs(theta * product).sum() / 2
+                + np.abs(stats.xty * theta).sum()
+                + stats.yty / 2
+            )
+            uncertainty = (
+                64
+                * np.finfo(np.float64).eps
+                * (self.problem.n_samples + self.problem.n_features)
+                * scale
+            )
+            # Near cancellation, cross products cannot resolve the residual loss.
+            if (
+                math.isfinite(value)
+                and value >= 0
+                and (uncertainty == 0 or value > uncertainty)
+            ):
+                return float(value / self.problem.n_samples), (
+                    product - stats.xty
+                ) / self.problem.n_samples
+        return self._sample_value_gradient(theta)
+
+    def _sample_value_gradient(self, theta: Array) -> tuple[float, Array]:
         function = (
             _regression_batch if self.problem.task == "regression" else _logistic_batch
         )
@@ -223,13 +244,13 @@ class _Evaluation:
 
 class _Penalties:
     def __init__(self, problem: NumericalProblem, weights: Mapping[str, float]) -> None:
-        self.problem = problem
+        self.problem: NumericalProblem = problem
         known = {penalty.name for penalty in problem.penalties}
         unknown = set(weights) - known
         if unknown:
             raise ValidationError(f"Unknown penalty weights: {sorted(unknown)}")
         self.weights = {
-            penalty.name: float(weights.get(penalty.name, penalty.weight))
+            penalty.name: real_float(weights.get(penalty.name, penalty.weight))
             for penalty in problem.penalties
         }
         if any(
@@ -254,6 +275,12 @@ class _Penalties:
                 self.graphs.append(
                     (penalty, axes.index(penalty.graph.axis.name), mask, weight)
                 )
+            else:
+                assert_never(penalty)
+        if not np.isfinite(self.l1).all() or not np.isfinite(self.l2).all():
+            raise ValidationError(
+                "Combined local penalty weights exceed floating-point limits"
+            )
         self.graph_key = tuple(
             (
                 p.name,
@@ -294,6 +321,9 @@ class _Penalties:
         terms = []
         l1 = l2 = laplacian = 0.0
         for penalty in self.problem.penalties:
+            if self.weights[penalty.name] == 0:
+                terms.append((penalty.name, 0.0))
+                continue
             columns = [self.problem.features.index(name) for name in penalty.features]
             if isinstance(penalty, L1):
                 value = self.weights[penalty.name] * float(
@@ -307,7 +337,7 @@ class _Penalties:
                     / 2
                 )
                 l2 += value
-            else:
+            elif isinstance(penalty, Laplacian):
                 # This uses each named graph independently, including feature masks.
                 graph_value = 0.0
                 original = theta.reshape(
@@ -327,6 +357,8 @@ class _Penalties:
                     )
                 value = self.weights[penalty.name] * graph_value
                 laplacian += value
+            else:
+                assert_never(penalty)
             terms.append((penalty.name, value))
         return ObjectiveComponents(
             loss=loss, l1=l1, l2=l2, laplacian=laplacian, penalties=tuple(terms)
@@ -337,7 +369,14 @@ class _Penalties:
 
     def stationarity(self, theta: Array, loss_gradient: Array) -> float:
         gradient = self.smooth_gradient(theta, loss_gradient)
-        return float(np.linalg.norm(theta - _soft(theta - gradient, self.l1)))
+        shifted = theta - gradient
+        # Algebraic proximal-gradient mapping without subtracting nearby large values.
+        mapping = np.where(
+            shifted > self.l1,
+            gradient + self.l1,
+            np.where(shifted < -self.l1, gradient - self.l1, theta),
+        )
+        return _norm(mapping)
 
 
 def _soft(value: Array, threshold: Array | float) -> Array:
@@ -347,6 +386,15 @@ def _soft(value: Array, threshold: Array | float) -> Array:
 def _finite(value: Array, description: str) -> None:
     if not np.all(np.isfinite(value)):
         raise _NumericalError("nonfinite", f"Nonfinite {description}")
+
+
+def _norm(value: Array) -> float:
+    """Use a scaled vector norm, avoiding overflow while squaring finite entries."""
+    _finite(value, "norm input")
+    norm = float(linalg.norm(value.ravel()))
+    if not math.isfinite(norm):
+        raise _NumericalError("nonfinite", "Vector norm exceeds floating-point limits")
+    return norm
 
 
 def _cg_solve(
@@ -372,13 +420,13 @@ def _cg_solve(
         b.ravel(),
         x0=initial.ravel(),
         rtol=0,
-        atol=max(tolerance, 1e-14),
+        atol=tolerance,
         maxiter=max_iterations,
         callback=callback,
     )
     value = value.reshape(shape)
     _finite(value, "CG solution")
-    residual = float(np.linalg.norm(operator(value) - b))
+    residual = _norm(operator(value) - b)
     if info < 0:
         raise _NumericalError("linear_breakdown", "Conjugate gradient broke down")
     return value, residual, iterations
@@ -400,7 +448,7 @@ def _smooth_newton(
         _finite(gradient, "gradient")
         if not math.isfinite(value):
             raise _NumericalError("nonfinite", "Nonfinite objective")
-        residual = float(np.linalg.norm(gradient))
+        residual = _norm(gradient)
         if record is not None:
             record(iteration, theta, value, gradient)
         if residual <= tolerance:
@@ -463,8 +511,15 @@ class _Run:
 
     def assess(self, theta: Array) -> Array:
         loss, gradient = self.evaluation.value_gradient(theta)
+        _finite(gradient, "objective gradient")
         self.objective = self.penalties.components(theta, loss)
         self.stationarity = self.penalties.stationarity(theta, gradient)
+        if not math.isfinite(self.objective.total) or not math.isfinite(
+            self.stationarity
+        ):
+            raise _NumericalError(
+                "nonfinite", "Objective or stationarity is not finite"
+            )
         return gradient
 
     def diagnostics(self, converged: bool, termination: str) -> Diagnostics:
@@ -505,7 +560,7 @@ def _factor(
         eigenvalues, vectors = linalg.eigh(matrix)
         factor = ("eigen", (eigenvalues, vectors))
     cache.record_factorization()
-    cache.put(key, factor, nbytes=matrix.nbytes + matrix.shape[0] * 8)
+    cache.put(key, factor)
     return factor
 
 
@@ -515,17 +570,16 @@ def _factor_solve(factor: Factor, right: Array) -> Array:
         return linalg.cho_solve(data, right)
     eigenvalues, vectors = cast("tuple[Array, Array]", data)
     cutoff = (
-        np.finfo(np.float64).eps
-        * max(1.0, float(np.max(np.abs(eigenvalues))))
-        * len(eigenvalues)
+        np.finfo(np.float64).eps * float(np.max(np.abs(eigenvalues))) * len(eigenvalues)
     )
     if np.min(eigenvalues) < -100 * cutoff:
         raise _NumericalError(
             "indefinite", "The quadratic operator is not positive semidefinite"
         )
-    inverse = np.zeros_like(eigenvalues)
-    np.divide(1.0, eigenvalues, out=inverse, where=eigenvalues > cutoff)
-    return vectors @ (inverse * (vectors.T @ right))
+    transformed = vectors.T @ right
+    solution = np.zeros_like(transformed)
+    np.divide(transformed, eigenvalues, out=solution, where=eigenvalues > cutoff)
+    return vectors @ solution
 
 
 def _direct_bytes(problem: NumericalProblem, penalties: _Penalties) -> int:
@@ -548,30 +602,26 @@ def _uncoupled_quadratic(run: _Run, statistics: QuadraticStatistics) -> Array:
     else:
         eigenvalues, vectors = cast("tuple[Array, Array]", cached)
     cutoff = (
-        np.finfo(np.float64).eps
-        * np.maximum(1.0, np.max(np.abs(eigenvalues), axis=1))
-        * p.n_features
+        np.finfo(np.float64).eps * np.max(np.abs(eigenvalues), axis=1) * p.n_features
     )
     if np.any(eigenvalues < -100 * cutoff[:, None]):
         raise _NumericalError(
             "indefinite", "A quadratic stratum operator is not positive semidefinite"
         )
-    inverse = np.zeros_like(eigenvalues)
-    np.divide(1.0, eigenvalues, out=inverse, where=eigenvalues > cutoff[:, None])
     right = statistics.xty / p.n_samples
     transformed = np.einsum("kji,kj->ki", vectors, right)
+    solution = np.zeros_like(transformed)
+    np.divide(
+        transformed, eigenvalues, out=solution, where=eigenvalues > cutoff[:, None]
+    )
     # Null directions are assigned zero, selecting a canonical minimum-norm fit.
-    return np.einsum("kij,kj->ki", vectors, inverse * transformed)
+    return np.einsum("kij,kj->ki", vectors, solution)
 
 
 def _quadratic(
     run: _Run, config: DirectSolve | ConjugateGradient, theta: Array
 ) -> tuple[Array, None]:
     p, penalties, evaluation = run.problem, run.penalties, run.evaluation
-    if p.task != "regression" or np.any(penalties.l1):
-        raise ValidationError(
-            "A quadratic solver requires squared loss and zero L1 weights"
-        )
     if isinstance(config, DirectSolve):
         required = _direct_bytes(p, penalties)
         if required > config.max_bytes:
@@ -612,7 +662,7 @@ def _quadratic(
             ).reshape(theta.shape)
         iterations, tolerance = (
             1,
-            1e-7 * (1 + np.linalg.norm(statistics.xty / p.n_samples)),
+            1e-7 * _norm(statistics.xty / p.n_samples),
         )
     else:
         _, gradient_zero = evaluation.value_gradient(np.zeros_like(theta))
@@ -625,9 +675,9 @@ def _quadratic(
                 + penalties.graph_product(v)
             )
 
-        tolerance = config.tol * max(1.0, float(np.linalg.norm(right)))
+        tolerance = config.tol * _norm(right)
         theta, _, iterations = _cg_solve(
-            operator, right, theta, tolerance, config.max_iterations
+            operator, right, theta, tolerance / 2, config.max_iterations
         )
     _finite(theta, "quadratic coefficients")
     run.iterations = iterations
@@ -643,7 +693,7 @@ def _quadratic(
             elapsed_seconds=time.perf_counter() - run.started,
         )
     )
-    if run.stationarity > max(1e-7, 10 * tolerance):
+    if run.stationarity > tolerance:
         raise _NumericalError(
             "linear_limit", "The quadratic solver did not meet its optimality tolerance"
         )
@@ -652,10 +702,6 @@ def _quadratic(
 
 def _newton(run: _Run, config: Newton, theta: Array) -> tuple[Array, None]:
     penalties, evaluation = run.penalties, run.evaluation
-    if np.any(penalties.l1):
-        raise ValidationError(
-            "Newton requires zero L1 weights; use ADMM for nonsmooth penalties"
-        )
 
     def value_gradient(value: Array) -> tuple[float, Array]:
         loss, gradient = evaluation.value_gradient(value)
@@ -671,11 +717,11 @@ def _newton(run: _Run, config: Newton, theta: Array) -> tuple[Array, None]:
         )
 
     _, initial_gradient = value_gradient(theta)
-    tolerance = config.atol + config.rtol * float(np.linalg.norm(initial_gradient))
+    tolerance = config.atol + config.rtol * _norm(initial_gradient)
 
     def record(iteration: int, value: Array, objective: float, gradient: Array) -> None:
         run.iterations = iteration
-        run.stationarity = float(np.linalg.norm(gradient))
+        run.stationarity = _norm(gradient)
         run.history.append(
             IterationRecord(
                 iteration=iteration,
@@ -723,12 +769,10 @@ def _loss_prox(
             theta = np.linalg.solve(
                 np.swapaxes(factors, -1, -2), np.linalg.solve(factors, right[..., None])
             )[..., 0]
-            residual = float(
-                np.linalg.norm(
-                    evaluation.hvp(theta, theta)
-                    - stats.xty / p.n_samples
-                    + rho * (theta - v)
-                )
+            residual = _norm(
+                evaluation.hvp(theta, theta)
+                - stats.xty / p.n_samples
+                + rho * (theta - v)
             )
             return theta, residual
         _, zero_gradient = evaluation.value_gradient(np.zeros_like(v))
@@ -809,8 +853,10 @@ def _admm(
             u *= (old_rho / rho)[:, None, None]
         # The distance-to-exact-prox certificate is summably tightened.
         eta = 0.01 / iteration**1.5
-        x[0], inner_loss = _loss_prox(run, z - u[0], rho[0], x[0], rho[0] * eta, config)
-        if inner_loss > max(rho[0] * eta * 1.05, 1e-12):
+        x[0], inner_loss = _loss_prox(
+            run, z - u[0], rho[0], x[0], rho[0] * eta / 2, config
+        )
+        if inner_loss > rho[0] * eta:
             raise _NumericalError(
                 "inner_limit",
                 "The loss proximal solve did not meet its certified accuracy",
@@ -822,10 +868,10 @@ def _admm(
                 + penalties.graph_product(value),
                 rho[2] * (z - u[2]),
                 x[2],
-                rho[2] * eta,
+                rho[2] * eta / 2,
                 config.inner_cg_iterations,
             )
-            if inner_graph > max(rho[2] * eta * 1.05, 1e-12):
+            if inner_graph > rho[2] * eta:
                 raise _NumericalError(
                     "inner_limit",
                     "The graph proximal solve did not meet its certified accuracy",
@@ -837,15 +883,15 @@ def _admm(
         primal = x - z
         u += primal
         _finite(z, "ADMM coefficients")
-        previous_primal = np.linalg.norm(primal.reshape(3, -1), axis=1)
-        previous_dual = rho * np.linalg.norm(z - old_z)
-        primal_norm = float(np.linalg.norm(previous_primal))
-        dual_norm = float(np.linalg.norm(previous_dual))
+        previous_primal = np.array([_norm(block) for block in primal])
+        previous_dual = rho * _norm(z - old_z)
+        primal_norm = _norm(previous_primal)
+        dual_norm = _norm(previous_dual)
         primal_threshold = math.sqrt(x.size) * config.atol + config.rtol * max(
-            float(np.linalg.norm(x)), math.sqrt(3) * float(np.linalg.norm(z))
+            _norm(x), math.sqrt(3) * _norm(z)
         )
-        dual_threshold = math.sqrt(x.size) * config.atol + config.rtol * float(
-            np.linalg.norm(rho[:, None, None] * u)
+        dual_threshold = math.sqrt(x.size) * config.atol + config.rtol * _norm(
+            rho[:, None, None] * u
         )
         run.assess(z)
         assert run.objective is not None
@@ -867,7 +913,7 @@ def _admm(
             )
         )
         stationarity_threshold = math.sqrt(z.size) * config.atol + config.rtol * max(
-            1.0, float(np.linalg.norm(z))
+            1.0, _norm(z)
         )
         if (
             primal_norm <= primal_threshold
@@ -927,9 +973,7 @@ def _cvxpy(run: _Run, config: CVXPYSolver, theta: Array) -> tuple[Array, None]:
                 / 2
             )
     objective = cp.Problem(cp.Minimize(cost))
-    objective.solve(
-        solver=config.solver
-    ) if config.solver is not None else objective.solve()
+    objective.solve(solver=config.solver, verbose=config.verbose)
     if (
         objective.status not in {cp.OPTIMAL, cp.OPTIMAL_INACCURATE}
         or variable.value is None
@@ -954,6 +998,28 @@ def _cvxpy(run: _Run, config: CVXPYSolver, theta: Array) -> tuple[Array, None]:
     return theta, None
 
 
+def validate_solver(
+    solver: Solver, *, task: Literal["regression", "binary"], has_l1: bool
+) -> None:
+    """Reject incompatible explicit strategies before a source is opened."""
+    if isinstance(solver, QuadraticSolver):
+        validate_solver(solver.linear_solver, task=task, has_l1=has_l1)
+    elif isinstance(solver, (DirectSolve, ConjugateGradient)):
+        if task != "regression" or has_l1:
+            raise ValidationError(
+                "A quadratic solver requires squared loss and zero L1 weights"
+            )
+    elif isinstance(solver, Newton):
+        if has_l1:
+            raise ValidationError(
+                "Newton requires zero L1 weights; use ADMM for nonsmooth penalties"
+            )
+    elif isinstance(solver, (ADMM, AutoSolver, CVXPYSolver)):
+        pass
+    else:
+        assert_never(solver)
+
+
 def solve(
     problem: NumericalProblem,
     *,
@@ -965,6 +1031,7 @@ def solve(
 ) -> NumericalSuccess | NumericalFailure:
     """Solve a validated snapshot; input/data errors propagate, numerical limits do not."""
     penalties = _Penalties(problem, weights)
+    validate_solver(solver, task=problem.task, has_l1=bool(np.any(penalties.l1)))
     effective_initial = initial
     if initial is None and state is not None:
         if state.fingerprint != problem.fingerprint:
@@ -973,7 +1040,7 @@ def solve(
     theta = (
         np.zeros((problem.n_nodes, problem.n_features))
         if effective_initial is None
-        else np.array(effective_initial, dtype=np.float64, copy=True)
+        else np.array(readonly_float_array(effective_initial), copy=True)
     )
     if theta.shape != (problem.n_nodes, problem.n_features) or not np.all(
         np.isfinite(theta)

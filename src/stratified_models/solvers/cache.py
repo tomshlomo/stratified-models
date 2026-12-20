@@ -13,12 +13,27 @@ from stratified_models.solvers.types import CacheStatistics
 
 def _size(value: object) -> int:
     if isinstance(value, np.ndarray):
+        if value.dtype.hasobject:
+            msg = "Cache payload arrays cannot contain object references."
+            raise TypeError(msg)
         return value.nbytes
     if isinstance(value, (tuple, list)):
         return sum(_size(item) for item in value)
-    if isinstance(value, (float, int, bool, np.number)):
+    if isinstance(value, np.number):
+        return value.nbytes
+    if isinstance(value, (bool, np.bool_)):
+        return 1
+    if isinstance(value, int):
+        return max(8, (value.bit_length() + 8) // 8)
+    if isinstance(value, float):
         return 8
-    msg = "Specify nbytes explicitly for cache entries without NumPy array storage."
+    if isinstance(value, complex):
+        return 16
+    if isinstance(value, str):
+        return len(value.encode("utf-8"))
+    if isinstance(value, bytes):
+        return len(value)
+    msg = "Cache payloads must contain numerical arrays, scalar values, strings, bytes, or tuples/lists of these."
     raise TypeError(msg)
 
 
@@ -28,14 +43,30 @@ def _freeze(value: object) -> object:
         return np.frombuffer(array.tobytes(), dtype=array.dtype).reshape(array.shape)
     if isinstance(value, (tuple, list)):
         return tuple(_freeze(item) for item in value)
-    return value
+    if isinstance(value, np.number):
+        return value.dtype.type(value)
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, float):
+        return float(value)
+    if isinstance(value, complex):
+        return complex(value)
+    if isinstance(value, str):
+        return str(value)
+    if isinstance(value, bytes):
+        return bytes(value)
+    msg = "Unsupported cache payload."
+    raise TypeError(msg)
 
 
 class SolverCache:
     """Caches numerical operators by exact, caller-supplied dependency keys.
 
-    A cache does not own warm starts. Its byte budget counts stored numerical
-    payloads; Python key/container overhead is not included. Calls are thread-safe,
+    A cache does not own warm starts. Its byte budget counts stored array/scalar
+    payloads and encoded string/byte metadata; Python key/container overhead is
+    not included. Calls are thread-safe,
     but two concurrent cache misses may independently compute the same factor.
     """
 
@@ -71,10 +102,19 @@ class SolverCache:
             return entry[0]
 
     def put(self, key: Hashable, value: object, *, nbytes: int | None = None) -> bool:
-        """Store an owned immutable payload, or return False when over budget."""
-        size = _size(value) if nbytes is None else nbytes
+        """Store owned immutable values, with an optional conservative size estimate.
+
+        ``nbytes`` may include extra working/storage costs but cannot underreport
+        the measured payload. Unsupported mutable objects are rejected even when
+        a size is supplied.
+        """
+        measured_size = _size(value)
+        size = measured_size if nbytes is None else nbytes
         if isinstance(size, bool) or not isinstance(size, int) or size < 0:
             msg = "nbytes must be a nonnegative integer."
+            raise ValueError(msg)
+        if size < measured_size:
+            msg = "nbytes cannot be smaller than the measured cache payload."
             raise ValueError(msg)
         with self._lock:
             if size > self._max_bytes or self._max_bytes == 0:

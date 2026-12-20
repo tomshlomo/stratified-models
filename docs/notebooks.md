@@ -13,6 +13,8 @@ uv run --extra common marimo edit examples/01_graph_regression.py
 
 Use `marimo run` instead of `marimo edit` for an application view. Each source is an ordinary Python marimo notebook; run commands from the repository root. Notebook helpers are local to `examples/` and do not belong to the installed numerical core.
 
+Reusable paper-data preparation and recipe construction live in `examples/_paper_data.py`. Presentation, metric input contracts, and the external component codec live in `examples/_support.py`. Notebook cells select settings, compose these operations, and display their results. Editing an analysis DataFrame does not mutate the owned paper snapshot or its provenance.
+
 To execute all quick defaults and build rendered previews:
 
 ```sh
@@ -25,7 +27,7 @@ The exporter writes a review index at `notebook_exports/index.html` and bundles 
 uv run python -m http.server 8080 --bind 127.0.0.1 --directory notebook_exports
 ```
 
-Open `http://127.0.0.1:8080` for the review index. The HTML files preserve the measured default outputs and need no external assets. Open the Python notebook in marimo to change controls or submit a full experiment. The exporter checks notebook structure first and applies a per-notebook execution timeout.
+Open `http://127.0.0.1:8080` for the review index. The HTML files preserve the measured default outputs and need no external assets. Open the Python notebook in marimo to change controls or submit a full experiment. The exporter checks notebook structure first and applies a finite per-notebook execution timeout. It rejects colliding output filenames and reports an error if a marimo format change prevents the matching frontend assets from being bundled.
 
 ## Review sequence
 
@@ -60,6 +62,8 @@ Interactive wall times include relevant first-use compilation and are not contro
 
 Quick defaults use deterministic local synthetic snapshots and make no network requests. Paper data loading is explicit and records source provenance. The paper notebooks distinguish synthetic illustrations from original-data reproductions; see [paper reproduction notes](paper_reproductions.md).
 
+Downloaded and cached data have size limits and verified content hashes. Archives must contain one unambiguous reviewed member. Numeric data are parsed before the paper's geographic filtering, so missing or malformed rows produce an explicit data-integrity error rather than silently disappearing from the evaluation.
+
 Streaming examples change batch partitions of one already-defined snapshot. They do not regenerate a different random dataset for each batch size. The numerical solver can scan a source repeatedly, while transforms and validation can require additional preparation scans.
 
 The optional larger Parquet experiment writes data in bounded chunks. Its displayed process RSS is a high-water measurement including imports and prior notebook activity, not an isolated memory bound. Separate fresh-process resource checks measure growth at fixed batch and model sizes. Reproduce the preparation measurements, then include numerical fitting, with:
@@ -76,7 +80,7 @@ Prediction streams carry row identifiers. They are consumed incrementally in pro
 
 ## Reproducibility and verification
 
-The review notebooks expose a `review_checks` mapping with executable assertions. Checks cover reference objectives, batch equivalence, input immutability, finite probabilities, numerical failure branches, sklearn cloning, artifact checksums, and fitted-component round trips as applicable. Run the four general workflow journeys with:
+All six review notebooks expose a `review_checks` mapping with executable assertions. Checks cover reference objectives, batch equivalence, input immutability, finite scores, numerical failure branches, sklearn cloning, artifact checksums, and fitted-component round trips as applicable. Run their quick journeys and selected controls, including uneven Parquet batches, with:
 
 ```sh
 RUN_NOTEBOOK_TESTS=1 uv run --extra common python -m pytest tests/test_notebook_structure.py

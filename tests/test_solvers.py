@@ -128,6 +128,10 @@ def test_admm_matches_independent_convex_reference(
     record = result.diagnostics.history[-1]
     assert record.primal_residual <= record.primal_threshold
     assert record.dual_residual <= record.dual_threshold
+    assert all(
+        item.inner_residual <= item.inner_threshold
+        for item in result.diagnostics.history
+    )
     assert not result.coefficients.flags.writeable
 
 

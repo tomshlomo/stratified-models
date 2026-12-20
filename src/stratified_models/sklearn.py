@@ -14,6 +14,7 @@ from stratified_models.errors import (
     SchemaError,
     StratifiedModelsError,
 )
+from stratified_models.specs import BinaryLogisticSpec, Pipeline, RegressionSpec
 
 try:
     from sklearn.base import BaseEstimator, ClassifierMixin, RegressorMixin
@@ -29,7 +30,6 @@ if TYPE_CHECKING:
     from stratified_models.prepared import PreparationOptions
     from stratified_models.solvers import Solver
     from stratified_models.solvers.types import Diagnostics
-    from stratified_models.specs import BinaryLogisticSpec, Pipeline, RegressionSpec
 
 
 class FitFailedError(StratifiedModelsError, RuntimeError):
@@ -82,7 +82,7 @@ def _clear_fitted(estimator: BaseEstimator) -> None:
 
 def _check_input(
     estimator: StratifiedRegressor | StratifiedBinaryClassifier, X: object
-) -> None:
+) -> tuple[str, ...] | None:
     check_is_fitted(estimator, "predictor_")
     names = _input_columns(X)
     expected_names = getattr(estimator, "feature_names_in_", None)
@@ -93,16 +93,17 @@ def _check_input(
     ):
         msg = "Prediction columns must match fitting columns and their order."
         raise SchemaError(msg)
-    count = (
-        len(names)
-        if names is not None
-        else np.asarray(X).shape[1]
-        if np.asarray(X).ndim == 2
-        else None
-    )
+    if names is not None:
+        count = len(names)
+    else:
+        values = np.asarray(X)
+        count = values.shape[1] if values.ndim == 2 else None
     if count != estimator.n_features_in_:
         msg = f"Expected {estimator.n_features_in_} input columns, received {count}."
         raise SchemaError(msg)
+    return (
+        tuple(expected_names) if names is None and expected_names is not None else None
+    )
 
 
 def _check_target_alignment(X: object, y: object) -> None:
@@ -150,19 +151,23 @@ class StratifiedRegressor(RegressorMixin, BaseEstimator):
         from stratified_models.fit import FitFailure, fit
 
         _clear_fitted(self)
-        _metadata(self, X)
+        if not isinstance(self.recipe, Pipeline) or not isinstance(
+            self.recipe.model, RegressionSpec
+        ):
+            msg = "The regressor requires a regression recipe."
+            raise SchemaError(msg)
         result = fit(self.recipe, X, y, solver=self.solver, options=self.options)
         if isinstance(result, FitFailure):
-            _clear_fitted(self)
             raise FitFailedError(result)
+        _metadata(self, X)
         self.predictor_ = result.predictor
         self.diagnostics_ = result.diagnostics
         self.coef_ = result.predictor.coefficients
         return self
 
     def predict(self, X: object) -> NDArray[np.float64]:
-        _check_input(self, X)
-        return self.predictor_.predict(X)
+        feature_names = _check_input(self, X)
+        return self.predictor_.predict(X, feature_names=feature_names)
 
 
 class StratifiedBinaryClassifier(ClassifierMixin, BaseEstimator):
@@ -173,7 +178,7 @@ class StratifiedBinaryClassifier(ClassifierMixin, BaseEstimator):
     predictor_: FittedBinaryClassifier
     diagnostics_: Diagnostics
     coef_: NDArray[np.float64]
-    classes_: NDArray
+    classes_: NDArray[np.generic]
 
     def __init__(
         self,
@@ -190,7 +195,11 @@ class StratifiedBinaryClassifier(ClassifierMixin, BaseEstimator):
         from stratified_models.fit import FitFailure, fit
 
         _clear_fitted(self)
-        _metadata(self, X)
+        if not isinstance(self.recipe, Pipeline) or not isinstance(
+            self.recipe.model, BinaryLogisticSpec
+        ):
+            msg = "The binary classifier requires a binary logistic recipe."
+            raise SchemaError(msg)
         _check_target_alignment(X, y)
         targets = np.asarray(y)
         if targets.ndim != 1:
@@ -204,26 +213,26 @@ class StratifiedBinaryClassifier(ClassifierMixin, BaseEstimator):
         encoded = (targets == classes[1]).astype(np.float64)
         result = fit(self.recipe, X, encoded, solver=self.solver, options=self.options)
         if isinstance(result, FitFailure):
-            _clear_fitted(self)
             raise FitFailedError(result)
+        _metadata(self, X)
         self.predictor_ = result.predictor
         self.diagnostics_ = result.diagnostics
         self.coef_ = result.predictor.coefficients
         self.classes_ = np.array(classes, copy=True)
         return self
 
-    def predict(self, X: object) -> NDArray:
-        _check_input(self, X)
-        codes = self.predictor_.predict(X)
+    def predict(self, X: object) -> NDArray[np.generic]:
+        feature_names = _check_input(self, X)
+        codes = self.predictor_.predict(X, feature_names=feature_names)
         return self.classes_[codes]
 
     def predict_proba(self, X: object) -> NDArray[np.float64]:
-        _check_input(self, X)
-        return self.predictor_.predict_proba(X)
+        feature_names = _check_input(self, X)
+        return self.predictor_.predict_proba(X, feature_names=feature_names)
 
     def decision_function(self, X: object) -> NDArray[np.float64]:
-        _check_input(self, X)
-        return self.predictor_.decision_function(X)
+        feature_names = _check_input(self, X)
+        return self.predictor_.decision_function(X, feature_names=feature_names)
 
 
 StratifiedClassifier = StratifiedBinaryClassifier

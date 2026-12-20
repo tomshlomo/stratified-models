@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Sequence
-from typing import TYPE_CHECKING, Literal
+from collections.abc import Iterable, Mapping, Sequence
+from functools import cached_property
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Literal, assert_never
 
 import attrs
 import numpy as np
@@ -20,7 +22,26 @@ type Edge = tuple[NodeLabel, NodeLabel, float]
 
 
 def _tuple[T](values: Iterable[T]) -> tuple[T, ...]:
+    if isinstance(values, (str, bytes)):
+        message = "expected a collection, not a single string"
+        raise ValidationError(message)
     return tuple(values)
+
+
+def real_float(value: float) -> float:
+    """Parse a real scalar without silently discarding a complex component."""
+    scalar = np.asarray(value)
+    if scalar.ndim != 0:
+        message = "expected a real scalar, not an array"
+        raise ValidationError(message)
+    if np.iscomplexobj(scalar) or isinstance(scalar.item(), complex):
+        message = "expected a real scalar, not a complex value"
+        raise ValidationError(message)
+    try:
+        return float(scalar.item())
+    except (TypeError, ValueError, OverflowError) as error:
+        message = "expected a real scalar"
+        raise ValidationError(message) from error
 
 
 def validate_name(value: str, *, kind: str = "name") -> None:
@@ -52,6 +73,9 @@ def _label(value: object) -> NodeLabel:
 
 
 def _labels(values: Iterable[NodeLabel]) -> tuple[NodeLabel, ...]:
+    if isinstance(values, (str, bytes)):
+        message = "axis nodes must be a collection, not a single string"
+        raise ValidationError(message)
     return tuple(_label(value) for value in values)
 
 
@@ -73,11 +97,16 @@ class Axis:
     def size(self) -> int:
         return len(self.nodes)
 
+    @cached_property
+    def _indices(self) -> Mapping[NodeLabel, int]:
+        return MappingProxyType(
+            {label: index for index, label in enumerate(self.nodes)}
+        )
+
     def index(self, label: NodeLabel) -> int:
         try:
-            label = _label(label)
-            return self.nodes.index(label)
-        except (ValueError, ValidationError) as error:
+            return self._indices[_label(label)]
+        except (KeyError, ValidationError) as error:
             message = f"unknown node {label!r} for axis {self.name!r}"
             raise UnknownNodeError(message) from error
 
@@ -86,13 +115,12 @@ class Axis:
         if observed.ndim != 1:
             message = f"axis {self.name!r} requires one-dimensional labels"
             raise SchemaError(message)
-        lookup = {label: index for index, label in enumerate(self.nodes)}
         encoded = np.empty(len(observed), dtype=np.int64)
         for row, value in enumerate(observed):
             label = value.item() if isinstance(value, np.generic) else value
             try:
                 label = _label(label)
-                encoded[row] = lookup[label]
+                encoded[row] = self._indices[label]
             except (KeyError, TypeError, ValidationError) as error:
                 message = f"unknown node {label!r} at row {row} for axis {self.name!r}"
                 raise UnknownNodeError(message) from error
@@ -106,7 +134,7 @@ def _edges(values: Iterable[Edge]) -> tuple[Edge, ...]:
             message = "each edge must be (left node, right node, weight)"
             raise ValidationError(message)
         left, right, weight = edge
-        edges.append((_label(left), _label(right), float(weight)))
+        edges.append((_label(left), _label(right), real_float(weight)))
     return tuple(edges)
 
 
@@ -134,13 +162,14 @@ class Graph:
 
     @property
     def indexed_edges(self) -> tuple[tuple[int, int, float], ...]:
-        lookup = {node: index for index, node in enumerate(self.axis.nodes)}
         return tuple(
-            (lookup[left], lookup[right], weight) for left, right, weight in self.edges
+            (self.axis.index(left), self.axis.index(right), weight)
+            for left, right, weight in self.edges
         )
 
     @classmethod
     def path(cls, *, axis: Axis, weight: float = 1.0) -> Graph:
+        weight = real_float(weight)
         if not math.isfinite(weight) or weight < 0:
             message = "graph edge weights must be finite and nonnegative"
             raise ValidationError(message)
@@ -164,7 +193,7 @@ def _validate_penalty(name: str, weight: float, features: tuple[str, ...]) -> No
 @attrs.frozen(kw_only=True)
 class L1:
     name: str
-    weight: float = attrs.field(converter=float)
+    weight: float = attrs.field(converter=real_float)
     features: tuple[str, ...] = attrs.field(converter=_tuple)
 
     def __attrs_post_init__(self) -> None:
@@ -174,7 +203,7 @@ class L1:
 @attrs.frozen(kw_only=True)
 class L2:
     name: str
-    weight: float = attrs.field(converter=float)
+    weight: float = attrs.field(converter=real_float)
     features: tuple[str, ...] = attrs.field(converter=_tuple)
 
     def __attrs_post_init__(self) -> None:
@@ -184,7 +213,7 @@ class L2:
 @attrs.frozen(kw_only=True)
 class Laplacian:
     name: str
-    weight: float = attrs.field(converter=float)
+    weight: float = attrs.field(converter=real_float)
     features: tuple[str, ...] = attrs.field(converter=_tuple)
     graph: Graph
 
@@ -214,12 +243,14 @@ def _validate_model(
         if unknown:
             message = f"penalty {penalty.name!r} references unknown features: {sorted(unknown)}"
             raise ValidationError(message)
-        if (
-            isinstance(penalty, Laplacian)
-            and axes_by_name.get(penalty.graph.axis.name) != penalty.graph.axis
-        ):
-            message = f"graph axis for penalty {penalty.name!r} does not match the declared model axis and node order"
-            raise ValidationError(message)
+        if isinstance(penalty, (L1, L2)):
+            continue
+        if isinstance(penalty, Laplacian):
+            if axes_by_name.get(penalty.graph.axis.name) != penalty.graph.axis:
+                message = f"graph axis for penalty {penalty.name!r} does not match the declared model axis and node order"
+                raise ValidationError(message)
+        else:
+            assert_never(penalty)
 
 
 @attrs.frozen(kw_only=True)

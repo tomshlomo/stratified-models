@@ -14,7 +14,6 @@ def _():
     import hashlib
     import json
     import tempfile
-    from collections.abc import Mapping
     from pathlib import Path
 
     import marimo as mo
@@ -29,7 +28,8 @@ def _():
 
     from _support import (
         COLORS, OffsetFeature, calibration_bins, classification_metrics,
-        diagnostics_summary, package_versions, plot_style, require_success,
+        decode_offset, diagnostics_summary, encode_offset, package_versions,
+        plot_style, require_success,
         style_axes, synthetic_classification,
     )
     from stratified_models import (
@@ -65,7 +65,6 @@ def _():
         L2,
         Laplacian,
         LogUniform,
-        Mapping,
         Minimize,
         OffsetFeature,
         Path,
@@ -81,7 +80,9 @@ def _():
         classification_metrics,
         clone,
         compose,
+        decode_offset,
         diagnostics_summary,
+        encode_offset,
         fit,
         from_pandas,
         hashlib,
@@ -516,12 +517,13 @@ def _(
     ArtifactError,
     CodecRegistry,
     ComponentCodec,
-    Mapping,
     OffsetFeature,
     Path,
     Pipeline,
     Standardize,
     compose,
+    decode_offset,
+    encode_offset,
     final_test_x,
     fit,
     load_binary_classifier,
@@ -535,20 +537,10 @@ def _(
     workflow_x,
     workflow_y,
 ):
-    def _encode_offset(value: OffsetFeature) -> dict[str, str | float]:
-        return {"column": value.column, "offset": value.offset}
-
-    def _decode_offset(state: Mapping[str, object]) -> OffsetFeature:
-        _column = state["column"]
-        _offset = state["offset"]
-        if not isinstance(_column, str) or not isinstance(_offset, (int, float)):
-            raise ValueError("Invalid offset component state.")
-        return OffsetFeature(column=_column, offset=float(_offset))
-
     custom_registry = CodecRegistry(
         codecs=(ComponentCodec(
             name="notebooks.offset-feature.v1", component_type=OffsetFeature,
-            encode=_encode_offset, decode=_decode_offset,
+            encode=encode_offset, decode=decode_offset,
         ),)
     )
     custom_recipe = Pipeline(

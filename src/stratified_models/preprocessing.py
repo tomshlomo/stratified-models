@@ -28,12 +28,15 @@ from stratified_models.errors import (
     SchemaError,
     ValidationError,
 )
-from stratified_models.specs import validate_name, validate_names
+from stratified_models.specs import real_float, validate_name, validate_names
 
 type Batch = FeatureBatch | TrainingBatch
 
 
 def _tuple[T](values: Iterable[T]) -> tuple[T, ...]:
+    if isinstance(values, (str, bytes)):
+        message = "expected a collection, not a single string"
+        raise ValidationError(message)
     return tuple(values)
 
 
@@ -94,8 +97,30 @@ class TransformRecipe(Protocol):
 type TransformStep = TransformRecipe | FittedTransform
 
 
-def _scan(source: BatchSource[Batch]) -> Generator[Batch]:
+def _same_row_id(left: object, right: object) -> bool:
+    if isinstance(left, tuple) and isinstance(right, tuple):
+        return len(left) == len(right) and all(
+            _same_row_id(a, b) for a, b in zip(left, right, strict=True)
+        )
+    return (
+        left is right
+        or bool(left == right)
+        or (type(left) is type(right) and bool(left != left) and bool(right != right))
+    )
+
+
+def _same_row_ids(left: NDArray, right: NDArray) -> bool:
+    if np.array_equal(left, right):
+        return True
+    return left.shape == right.shape and all(
+        _same_row_id(a, b) for a, b in zip(left, right, strict=True)
+    )
+
+
+def _scan[B: Batch](source: BatchSource[B]) -> Generator[B]:
     snapshot = source.snapshot_id
+    columns = tuple(source.column_names)
+    expected_rows = source.n_rows
     count = 0
     iterator = source.batches()
     try:
@@ -103,13 +128,24 @@ def _scan(source: BatchSource[Batch]) -> Generator[Batch]:
             if source.snapshot_id != snapshot:
                 message = "source snapshot changed during preprocessing"
                 raise ReplayError(message)
+            if not isinstance(batch, (FeatureBatch, TrainingBatch)):
+                message = "transform sources must yield feature or training batches"
+                raise SchemaError(message)
+            if tuple(source.column_names) != columns or tuple(batch.columns) != columns:
+                message = (
+                    "transform batch columns differ from the declared source schema"
+                )
+                raise SchemaError(message)
             count += len(batch.row_ids)
             yield batch
         if source.snapshot_id != snapshot:
             message = "source snapshot changed during preprocessing"
             raise ReplayError(message)
-        if source.n_rows is not None and count != source.n_rows:
-            message = f"source declared {source.n_rows} rows but replayed {count}"
+        if tuple(source.column_names) != columns:
+            message = "transform source schema changed during reading"
+            raise SchemaError(message)
+        if expected_rows is not None and count != expected_rows:
+            message = f"source declared {expected_rows} rows but replayed {count}"
             raise ReplayError(message)
     finally:
         iterator.close()
@@ -135,9 +171,14 @@ class Standardize:
                 batch_count = len(values)
                 if batch_count == 0:
                     continue
-                batch_means = values.mean(axis=0)
-                centered = values - batch_means
+                shifted = values - values[0]
+                shifted_means = shifted.mean(axis=0)
+                batch_means = values[0] + shifted_means
+                centered = shifted - shifted_means
                 batch_m2 = np.sum(centered * centered, axis=0)
+                if count == 0:
+                    means, m2, count = batch_means, batch_m2, batch_count
+                    continue
                 delta = batch_means - means
                 total = count + batch_count
                 means += delta * (batch_count / total)
@@ -200,9 +241,16 @@ class FittedStandardize:
         self.output_columns(tuple(batch.columns))
         columns = dict(batch.columns)
         for index, name in enumerate(self.columns):
-            columns[name] = (
-                _numeric_column(batch, name) - self.means[index]
-            ) / self.scales[index]
+            with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                values = (
+                    _numeric_column(batch, name) - self.means[index]
+                ) / self.scales[index]
+            if not np.all(np.isfinite(values)):
+                message = (
+                    f"standardization of column {name!r} exceeded finite float64 values"
+                )
+                raise DataValidationError(message)
+            columns[name] = values
         return _replace_columns(batch, columns)
 
 
@@ -248,8 +296,12 @@ def _validate_bins(
     if column == output:
         message = "bin output must differ from its input column"
         raise ValidationError(message)
-    if isinstance(n_bins, bool) or not isinstance(n_bins, int) or n_bins <= 0:
-        message = "n_bins must be a positive integer"
+    if (
+        isinstance(n_bins, bool)
+        or not isinstance(n_bins, int)
+        or not 0 < n_bins <= np.iinfo(np.int64).max
+    ):
+        message = "n_bins must be a positive int64-sized integer"
         raise ValidationError(message)
     if not math.isfinite(origin) or not math.isfinite(width) or width <= 0:
         message = "bin origin must be finite and width must be positive and finite"
@@ -263,8 +315,8 @@ def _validate_bins(
 class FixedWidthBins:
     column: str
     output: str
-    origin: float = attrs.field(converter=float)
-    width: float = attrs.field(converter=float)
+    origin: float = attrs.field(converter=real_float)
+    width: float = attrs.field(converter=real_float)
     n_bins: int
 
     def __attrs_post_init__(self) -> None:
@@ -286,8 +338,8 @@ class FixedWidthBins:
 class FittedFixedWidthBins:
     column: str
     output: str
-    origin: float = attrs.field(converter=float)
-    width: float = attrs.field(converter=float)
+    origin: float = attrs.field(converter=real_float)
+    width: float = attrs.field(converter=real_float)
     n_bins: int
 
     def __attrs_post_init__(self) -> None:
@@ -315,10 +367,12 @@ class FittedFixedWidthBins:
         if np.any(values < self.origin) or np.any(values >= upper):
             message = f"column {self.column!r} contains values outside bin domain [{self.origin}, {upper})"
             raise DataValidationError(message)
-        bins = np.minimum(
-            np.floor((values - self.origin) / self.width).astype(np.int64),
-            self.n_bins - 1,
-        )
+        positions = np.floor((values - self.origin) / self.width)
+        last_bin = positions >= self.n_bins - 1
+        # Clamp before casting: a rounded upper edge can exceed int64 capacity.
+        positions[last_bin] = 0
+        bins = positions.astype(np.int64)
+        bins[last_bin] = self.n_bins - 1
         return _replace_columns(batch, {**batch.columns, self.output: bins})
 
 
@@ -384,7 +438,7 @@ class FittedTransformChain:
             if tuple(transformed.columns) != expected_columns:
                 message = "feature transform output does not match its declared columns"
                 raise SchemaError(message)
-            if not np.array_equal(batch.row_ids, transformed.row_ids):
+            if not _same_row_ids(batch.row_ids, transformed.row_ids):
                 message = "feature transforms must preserve row identities and order"
                 raise SchemaError(message)
             if isinstance(batch, TrainingBatch) and (
@@ -420,7 +474,7 @@ class TransformedSource[B: Batch]:
         return self.transformers.output_columns(self.source.column_names)
 
     def batches(self) -> Generator[B]:
-        iterator = self.source.batches()
+        iterator = _scan(self.source)
         try:
             for batch in iterator:
                 yield self.transformers.transform(batch)

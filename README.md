@@ -99,6 +99,8 @@ result = fit_batches(recipe, source, solver=ADMM())
 
 Sources produce aligned batches and replay one stable snapshot. Preprocessing fits independently of the optimizer. Streaming regression can prepare per-stratum sufficient statistics when their quadratic feature-size storage fits the preparation budget. `PreparationOptions(statistics_max_bytes=0)` disables these preparation-time statistics; CG or ADMM then evaluates the loss through sample replays. A direct solver can assemble its required quadratic statistics within its own configured memory limit. Logistic fitting uses repeated scans. Prediction also offers closable batch streams.
 
+When cross-product subtraction cannot resolve a near-zero squared loss accurately, the solver evaluates residuals through a sample replay. Diagnostics count that pass; compatible statistics and factorizations remain reusable.
+
 For repeated weights, use `prepare`/`prepare_batches` and `SolveSession`. Sessions retain warm-start state for one prepared dataset. Create a fresh session for a cold start. Explicitly shared `SolverCache` objects reuse compatible factors independently of warm starts. Cache keys distinguish data, normalization, graph structure, weights, penalty parameters and precision as applicable. Cache payloads are byte-bounded; active work buffers and Python container overhead are separate.
 
 `InitialGuess.from_predictor(...)` transfers a primal starting point explicitly. Changed standardization can be transported through supported affine coordinate conversions; changed stratum meaning is rejected. Cross-validation keeps fold-specific preprocessing and warm starts separate while sharing compatible cached computations. Tuning accepts raw training/validation source pairs and never materializes all validation predictions to compute built-in metrics.
@@ -110,6 +112,8 @@ For repeated weights, use `prepare`/`prepare_batches` and `SolveSession`. Sessio
 Optional extras are `pandas`, `polars`, `parquet`, `sklearn`, `tuning`, `cvxpy`, and `notebooks`. `pip install ".[common]"` installs the common bundle. Importing the core does not import these integrations. The separate `stratified_models.sklearn` estimators follow sklearn's mutable fit/clone conventions and delegate to the immutable native API.
 
 `save_artifact` writes a versioned JSON manifest and checksummed numerical arrays. Task-specific `load_regressor` and `load_binary_classifier` preserve return types. Built-in transforms round-trip; custom components supply explicit codecs. Artifacts contain prediction state, not sample sources or optimizer sessions.
+
+Built-in artifact schemas use a strict, tagged `cattrs` converter shared by reading and writing. Loaders reject malformed collection types, unknown component fields, nonfinite numbers and oversized payloads. Format v1 remains readable, including artifacts produced before this converter was introduced.
 
 ## Development and scope
 

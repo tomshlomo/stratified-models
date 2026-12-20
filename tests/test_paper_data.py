@@ -18,17 +18,22 @@ from examples._paper_data import (
     HOUSE_LONGITUDE,
     DataArtifact,
     DataIntegrityError,
+    PaperDataset,
+    PaperModel,
     binary_metrics,
     extract_verified,
     fetch_artifact,
+    house_price_recipe,
     inclusive_bin_width,
     mean_penalty_weight,
+    mesothelioma_recipe,
     prepare_house_prices,
     prepare_mesothelioma,
     regression_metrics,
     synthetic_house_prices,
     synthetic_mesothelioma,
 )
+from stratified_models.data import source_from_data
 
 
 @pytest.fixture
@@ -49,6 +54,23 @@ def archive_bytes(content: bytes) -> bytes:
     with zipfile.ZipFile(buffer, "w") as archive:
         archive.writestr("data.csv", content)
     return buffer.getvalue()
+
+
+@pytest.fixture
+def mesothelioma_rows() -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "age": [19.0, 85.0],
+            "gender": [1, 0],
+            "city": [0, 1],
+            "keep side": [0, 1],
+            "type of MM": [0, 1],
+            "habit of cigarette": [0, 1],
+            "diagnosis method": [1, 2],
+            "class of diagnosis": [1, 2],
+            "glucose": [90, 110],
+        }
+    )
 
 
 def test_download_requires_explicit_opt_in_and_checks_existing_cache(
@@ -102,20 +124,10 @@ def test_changed_archive_contents_are_rejected(artifact: DataArtifact) -> None:
         extract_verified(archive_bytes(b"unreviewed replacement"), artifact)
 
 
-def test_mesothelioma_removes_outcome_leak_and_preserves_declared_categories() -> None:
-    raw = pd.DataFrame(
-        {
-            "age": [19.0, 85.0],
-            "gender": [1, 0],
-            "city": [0, 1],
-            "keep side": [0, 1],
-            "type of MM": [0, 1],
-            "habit of cigarette": [0, 1],
-            "diagnosis method": [1, 2],
-            "class of diagnosis": [1, 2],
-            "glucose": [90, 110],
-        }
-    )
+def test_mesothelioma_removes_outcome_leak_and_preserves_declared_categories(
+    mesothelioma_rows: pd.DataFrame,
+) -> None:
+    raw = mesothelioma_rows
     original = raw.copy(deep=True)
     prepared = prepare_mesothelioma(raw, sha256="fixture")
     assert prepared.frame["sex"].tolist() == ["Male", "Female"]
@@ -132,11 +144,52 @@ def test_mesothelioma_removes_outcome_leak_and_preserves_declared_categories() -
         prepare_mesothelioma(raw.assign(city=99), sha256="fixture")
 
 
+@pytest.mark.parametrize("invalid", [np.nan, np.inf, "unknown"])
+def test_mesothelioma_rejects_invalid_covariates_at_ingestion(
+    mesothelioma_rows: pd.DataFrame, invalid: object
+) -> None:
+    with pytest.raises(DataIntegrityError, match="snapshot contains"):
+        prepare_mesothelioma(
+            mesothelioma_rows.assign(glucose=invalid), sha256="fixture"
+        )
+
+
+def test_mesothelioma_rejects_schema_collisions_after_trimming(
+    mesothelioma_rows: pd.DataFrame,
+) -> None:
+    raw = mesothelioma_rows.assign(**{" glucose ": [90, 110]})
+    with pytest.raises(DataIntegrityError, match="unique"):
+        prepare_mesothelioma(raw, sha256="fixture")
+
+
+def test_paper_snapshot_is_detached_from_constructor_and_analysis_mutation() -> None:
+    original = synthetic_house_prices(n_rows=8)
+    source = original.frame
+    snapshot = PaperDataset(
+        name=original.name,
+        frame=source,
+        features=original.features,
+        provenance=original.provenance,
+    )
+    expected = source.copy(deep=True)
+    source.loc[:, "target"] = 0.0
+    analysis = snapshot.frame
+    analysis.loc[:, "target"] = 100.0
+    covariates = snapshot.x
+    covariates.loc[:, "sqft_living"] = 0.0
+    targets = snapshot.y
+    targets[:] = -1
+    pd.testing.assert_frame_equal(snapshot.frame, expected)
+    pd.testing.assert_frame_equal(snapshot.x, expected.drop(columns="target"))
+    np.testing.assert_array_equal(snapshot.y, expected["target"].to_numpy())
+
+
 def test_house_target_filter_and_covariates_match_declared_experiment() -> None:
     raw = pd.DataFrame({feature: [1.0, 2.0, 3.0] for feature in HOUSE_FEATURES})
     raw["lat"] = [47.3, 47.6, 47.4]
     raw["long"] = [-122.4, -121.8, -121.5]
     raw["price"] = [100_000.0, 400_000.0, 200_000.0]
+    raw["date"] = ["unused metadata"] * 3
     original = raw.copy(deep=True)
     prepared = prepare_house_prices(raw, sha256="fixture")
     assert prepared.features == HOUSE_FEATURES
@@ -148,6 +201,69 @@ def test_house_target_filter_and_covariates_match_declared_experiment() -> None:
     pd.testing.assert_frame_equal(raw, original)
     with pytest.raises(DataIntegrityError, match="strictly positive"):
         prepare_house_prices(raw.assign(price=0), sha256="fixture")
+
+
+@pytest.mark.parametrize("longitude", [np.nan, np.inf, "unknown"])
+def test_house_selection_does_not_silently_discard_malformed_longitude(
+    longitude: object,
+) -> None:
+    raw = pd.DataFrame({feature: [1.0, 2.0] for feature in HOUSE_FEATURES})
+    raw["lat"] = [47.3, 47.6]
+    raw["long"] = [-122.4, longitude]
+    raw["price"] = [100_000.0, 400_000.0]
+    with pytest.raises(DataIntegrityError, match="snapshot contains"):
+        prepare_house_prices(raw, sha256="fixture")
+
+
+@pytest.mark.parametrize(
+    "member", ["../data.csv", "/tmp/data.csv", "..\\data.csv", "C:data.csv", ".."]
+)
+def test_artifact_member_cannot_escape_cache_directory(member: str) -> None:
+    with pytest.raises(ValueError, match="single cache filename"):
+        DataArtifact(
+            name="invalid",
+            url="https://example.invalid/data.zip",
+            member=member,
+            sha256="0" * 64,
+            citation_url="https://example.invalid/source",
+            license_name="fixture",
+            license_url="https://example.invalid/license",
+        )
+
+
+@pytest.mark.parametrize("kind", ["not_zip", "missing", "duplicate"])
+def test_archive_requires_one_unambiguous_reviewed_member(
+    artifact: DataArtifact, kind: str
+) -> None:
+    if kind == "not_zip":
+        archive = b"not a zip file"
+    else:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as zipped:
+            if kind == "missing":
+                zipped.writestr("other.csv", b"x,y\n1,2\n")
+            else:
+                zipped.writestr("data.csv", b"x,y\n1,2\n")
+                with pytest.warns(UserWarning, match="Duplicate"):
+                    zipped.writestr("data.csv", b"x,y\n1,2\n")
+        archive = buffer.getvalue()
+    with pytest.raises(DataIntegrityError, match="archive"):
+        extract_verified(archive, artifact)
+
+
+def test_compressed_member_and_existing_cache_share_size_limit(
+    artifact: DataArtifact, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("examples._paper_data.MAX_ARCHIVE_BYTES", 1024)
+    oversized = b"x" * 2048
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as zipped:
+        zipped.writestr("data.csv", oversized)
+    with pytest.raises(DataIntegrityError, match="data size limit"):
+        extract_verified(buffer.getvalue(), artifact)
+    (tmp_path / artifact.member).write_bytes(oversized)
+    with pytest.raises(DataIntegrityError, match="data size limit"):
+        fetch_artifact(artifact, cache_dir=tmp_path, allow_download=False)
 
 
 @pytest.mark.parametrize("loss_multiplier", [1.0, 0.5])
@@ -220,3 +336,65 @@ def test_fixed_geographic_grid_includes_both_reviewed_extrema(
     assert domain[0] + width * n_bins > domain[1]
     encoded = np.floor((np.asarray(domain) - domain[0]) / width).astype(int)
     np.testing.assert_array_equal(encoded, [0, n_bins - 1])
+
+
+@pytest.mark.parametrize("model_name", ["Common", "Separate", "Stratified"])
+@pytest.mark.parametrize("penalize_intercept", [True, False])
+def test_classification_recipe_preserves_paper_masks_and_global_mean_scaling(
+    model_name: PaperModel, penalize_intercept: bool
+) -> None:
+    recipe = mesothelioma_recipe(
+        model_name,
+        features=("glucose",),
+        age_nodes=(19, 20),
+        n_train=100,
+        multiplier=2.0,
+        graph_scale=0.5,
+        penalize_intercept=penalize_intercept,
+    )
+    local, *graphs = recipe.model.penalties
+    assert local.features == (
+        ("glucose", "intercept") if penalize_intercept else ("glucose",)
+    )
+    assert local.weight == pytest.approx(
+        {"Common": 0.004, "Separate": 12.9, "Stratified": 0.52}[model_name] * 2 / 100
+    )
+    assert len(recipe.model.axes) == (0 if model_name == "Common" else 2)
+    if model_name == "Stratified":
+        assert {graph.name: graph.weight for graph in graphs} == {
+            "sex_graph": 0.1,
+            "age_graph": 5.0,
+        }
+        assert all(graph.features == ("glucose", "intercept") for graph in graphs)
+    else:
+        assert not graphs
+
+
+def test_spatial_recipe_uses_reviewed_domain_and_its_own_loss_conversion() -> None:
+    recipe = house_price_recipe(
+        "Stratified",
+        features=("sqft_living",),
+        grid_size=50,
+        n_train=100,
+        multiplier=2.0,
+        graph_scale=0.5,
+    )
+    penalties = {penalty.name: penalty for penalty in recipe.model.penalties}
+    assert penalties["local_l2"].weight == pytest.approx(0.00001)
+    assert penalties["local_l2"].features == ("sqft_living",)
+    for name in ("latitude_graph", "longitude_graph"):
+        assert penalties[name].weight == pytest.approx(0.0925)
+        assert penalties[name].features == ("sqft_living", "intercept")
+    source = source_from_data(
+        {
+            "sqft_living": np.array([100.0, 300.0]),
+            "lat": np.array(HOUSE_LATITUDE),
+            "long": np.array(HOUSE_LONGITUDE),
+        },
+        np.array([1.0, 2.0]),
+    )
+    transformed = recipe.preprocessing.fit(source).transform(next(source.batches()))
+    for axis in ("latitude_bin", "longitude_bin"):
+        np.testing.assert_array_equal(transformed.columns[axis], [0, 49])
+    np.testing.assert_array_equal(transformed.columns["intercept"], [1, 1])
+    np.testing.assert_allclose(transformed.columns["sqft_living"], [-1, 1])

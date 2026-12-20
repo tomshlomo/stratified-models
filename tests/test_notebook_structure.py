@@ -27,6 +27,8 @@ pytestmark = [
     "filename",
     (
         "01_graph_regression.py",
+        "02_mesothelioma.py",
+        "03_house_prices.py",
         "04_solver_diagnostics.py",
         "05_streaming.py",
         "06_workflow.py",
@@ -70,6 +72,14 @@ def test_default_notebook_journey(
             },
         ),
         (
+            "05_streaming.py",
+            {
+                "stream_task": "Squared regression",
+                "source_control": "Parquet",
+                "batch_control": 17,
+            },
+        ),
+        (
             "06_workflow.py",
             {"tuning_form": {"trials": 2}, "threshold_control": 0.8},
         ),
@@ -82,8 +92,10 @@ def test_notebook_control_journey(
 ) -> None:
     pytest.importorskip("marimo")
     pytest.importorskip("matplotlib")
-    if filename == "05_streaming.py":
+    if values.get("source_control") == "Polars":
         pytest.importorskip("polars")
+    if values.get("source_control") == "Parquet":
+        pytest.importorskip("pyarrow")
     if filename == "06_workflow.py":
         pytest.importorskip("optuna")
     root = Path(__file__).resolve().parents[1]
