@@ -1,0 +1,130 @@
+{
+  "format": "stratified-models-predictor",
+  "version": 1,
+  "model": {
+    "task": "regression",
+    "features": [
+      "x",
+      "intercept"
+    ],
+    "axes": [
+      {
+        "name": "bin",
+        "nodes": [
+          0,
+          1
+        ]
+      }
+    ],
+    "penalties": [
+      {
+        "type": "l1",
+        "name": "sparse",
+        "weight": 0.1,
+        "features": [
+          "x"
+        ]
+      },
+      {
+        "type": "l2",
+        "name": "ridge",
+        "weight": 0.2,
+        "features": [
+          "x"
+        ]
+      },
+      {
+        "type": "laplacian",
+        "name": "smooth",
+        "weight": 0.3,
+        "features": [
+          "x",
+          "intercept"
+        ],
+        "graph": {
+          "axis": "bin",
+          "edges": [
+            [
+              0,
+              1,
+              1.0
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  "preprocessing": [
+    {
+      "type": "bins",
+      "column": "position",
+      "output": "bin",
+      "origin": 0.0,
+      "width": 1.0,
+      "n_bins": 2
+    },
+    {
+      "type": "standardize",
+      "columns": [
+        "x"
+      ]
+    },
+    {
+      "type": "intercept",
+      "name": "intercept"
+    }
+  ],
+  "transformers": [
+    {
+      "type": "fitted_bins",
+      "column": "position",
+      "output": "bin",
+      "origin": 0.0,
+      "width": 1.0,
+      "n_bins": 2
+    },
+    {
+      "type": "fitted_standardize",
+      "columns": [
+        "x"
+      ],
+      "means": "array_1",
+      "scales": "array_2"
+    },
+    {
+      "type": "fitted_intercept",
+      "name": "intercept"
+    }
+  ],
+  "weights": {
+    "sparse": 0.4,
+    "ridge": 0.5,
+    "smooth": 0.6
+  },
+  "coefficients": "coefficients",
+  "arrays": {
+    "coefficients": {
+      "shape": [
+        2,
+        2
+      ],
+      "dtype": "<f8"
+    },
+    "array_1": {
+      "shape": [
+        1
+      ],
+      "dtype": "<f8"
+    },
+    "array_2": {
+      "shape": [
+        1
+      ],
+      "dtype": "<f8"
+    }
+  },
+  "payload": {
+    "file": "arrays.npz",
+    "sha256": "480571bb5dbb34e0c9d58d806ab0ce7a6ccbf990d2cb82485238a2decad437bb"
+  }
+}
